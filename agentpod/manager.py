@@ -54,6 +54,9 @@ def discover_agentpod_boxes(ini_path: str = SANDBOXIE_INI_PATH) -> list[str]:
     return boxes
 
 
+_SAFE_POD_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
 class PodManager:
     """Thread-safe pool orchestrator for N concurrent AgentPods."""
 
@@ -70,9 +73,22 @@ class PodManager:
             min_tile_w=min_tile_w,
             min_tile_h=min_tile_h,
             auto_mount=auto_mount_monitors,
+            on_slot_moved=self._sync_pod_slot_shm,
         )
         self._pods: dict[str, AgentPod] = {}
         self._box_to_pod: dict[str, str] = {}
+        self._terminating_boxes: set[str] = set()
+
+    def _sync_pod_slot_shm(self, pod_id: str, slot):
+        with self._lock:
+            pod = self._pods.get(pod_id)
+        if pod is not None:
+            try:
+                with pod._lock:
+                    if not pod._closed:
+                        pod.shm_plane.set_monitor_rect(slot.rect())
+            except Exception:
+                pass
 
     def available_boxes(self) -> list[str]:
         return discover_agentpod_boxes(self.ini_path)
@@ -109,20 +125,24 @@ class PodManager:
                     "Run deploy_sbiedll.ps1 to provision AgentPod boxes."
                 )
 
-            if pod_id and pod_id in self._pods:
-                return self._pods[pod_id]
+            if pod_id is not None:
+                if not isinstance(pod_id, str) or not _SAFE_POD_ID_RE.match(pod_id):
+                    raise ValueError(f"Invalid pod_id {pod_id!r}; allowed: [A-Za-z0-9._-] (1..64)")
+                if pod_id in self._pods:
+                    return self._pods[pod_id]
 
-            # Choose an unused Sandboxie Box
+            # Choose an unused Sandboxie Box (never pick boxes currently terminating)
+            busy_boxes = set(self._box_to_pod.keys()) | self._terminating_boxes
             chosen_box = None
             if preferred_box:
                 if preferred_box not in boxes:
                     raise ValueError(f"Box {preferred_box!r} not configured with AgentPod=y")
-                if preferred_box in self._box_to_pod:
-                    raise RuntimeError(f"Box {preferred_box!r} is already allocated to {self._box_to_pod[preferred_box]!r}")
+                if preferred_box in busy_boxes:
+                    raise RuntimeError(f"Box {preferred_box!r} is already allocated or terminating")
                 chosen_box = preferred_box
             else:
                 for b in boxes:
-                    if b not in self._box_to_pod:
+                    if b not in busy_boxes:
                         chosen_box = b
                         break
             if not chosen_box:
@@ -153,16 +173,29 @@ class PodManager:
     def list_pods(self) -> list[dict]:
         with self._lock:
             pods = list(self._pods.values())
-        return [p.info() for p in pods]
+        out = []
+        for p in pods:
+            try:
+                out.append(p.info())
+            except RuntimeError:
+                # Pod closed concurrently during teardown
+                pass
+        return out
 
     def destroy_pod(self, pod_id: str, clean_files: bool = False) -> dict:
         with self._lock:
             pod = self._pods.pop(pod_id, None)
             if not pod:
                 return {"ok": False, "error": f"Pod {pod_id!r} not found"}
-            self._box_to_pod.pop(pod.box_name, None)
-            self.display_pool.release(pod_id)
-        pod.close(terminate_apps=True, clean_files=clean_files)
+            # Keep box & slot reserved in terminating state until pod.close() finishes
+            self._terminating_boxes.add(pod.box_name)
+        try:
+            pod.close(terminate_apps=True, clean_files=clean_files)
+        finally:
+            with self._lock:
+                self._box_to_pod.pop(pod.box_name, None)
+                self._terminating_boxes.discard(pod.box_name)
+                self.display_pool.release(pod_id)
         return {"ok": True, "pod_id": pod_id, "box_name": pod.box_name, "cleaned_files": clean_files}
 
     def destroy_all(self, clean_files: bool = False) -> dict:

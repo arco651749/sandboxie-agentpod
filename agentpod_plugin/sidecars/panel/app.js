@@ -1,19 +1,23 @@
 /**
- * AgentPod Sidecar Controller (DXGI GPU 60 FPS + Persistent WebSocket Binary Stream)
- * - Direct WebSocket (ws://127.0.0.1:48381) binary JPEG streaming with drop-oldest coalescing
- * - Zero-HTTP-overhead 60Hz hover/drag/click/wheel/keyboard input over persistent WebSocket
- * - Automatic graceful fallback to HTTP daemon API if WS is reconnecting
- * - Multi-Pod Wall View, Per-Pod Human Takeover Lock, Freeze-Frame Annotation & Ask AI
+ * AgentPod Sidecar Controller (Phase 2 Hardened: DXGI GPU 60 FPS + Authenticated WS + IME & UX Polish)
+ * - Authenticated binary WebSocket (ws://127.0.0.1:<ws_port>/?token=...) with drop-oldest coalescing
+ * - Zero dynamic innerHTML (XSS-proof), diff-updated Wall View (zero flicker), independent Toast banner
+ * - Hardened CJK IME (preserves Ctrl+,/. full-width punctuation, blur reset, Esc cancel safety, post-IME Enter guard)
+ * - Multi-button pointer Set + lostpointercapture/blur release (no stuck drag), WS backpressure drop
+ * - Quality preset toggle (1080p/720p) & one-click Pod destroy
  */
 (function () {
   const statusDot = document.getElementById('statusDot');
   const podSelect = document.getElementById('podSelect');
   const btnViewMode = document.getElementById('btnViewMode');
   const btnNewPod = document.getElementById('btnNewPod');
+  const btnDestroyPod = document.getElementById('btnDestroyPod');
+  const btnQuality = document.getElementById('btnQuality');
   const btnHumanLock = document.getElementById('btnHumanLock');
   const btnRefresh = document.getElementById('btnRefresh');
   const podMeta = document.getElementById('podMeta');
   const fpsBadge = document.getElementById('fpsBadge');
+  const toastBanner = document.getElementById('toastBanner');
   const singleView = document.getElementById('singleView');
   const wallView = document.getElementById('wallView');
   const canvasStage = document.getElementById('canvasStage');
@@ -29,26 +33,34 @@
   let pods = [];
   let selectedPodId = '';
   let wallMode = false;
+  let highQuality = true; // true = 1920 Q90 @ 60fps, false = 1280 Q80 @ 30fps
 
-  // WebSocket 60 FPS DXGI Stream State
+  // WebSocket State
   let ws = null;
   let wsPort = 48381;
+  let wsToken = '';
   let wsConnected = false;
   let wsBackend = 'dxgi';
   let wsReconnectTimer = null;
+  let wsReconnectDelay = 1500;
   let latestFrameBlob = null;
   let isDecodingFrame = false;
   let frameCount = 0;
   let lastFpsTs = performance.now();
   let lastFrameAt = 0;
 
-  // HTTP fallback polling state (used only while WS is disconnected)
+  // Polling & concurrency guards
+  let refreshInFlight = false;
   let fallbackInFlight = false;
+  let lastSelectSignature = '';
+  let wallRenderSeq = 0;
+  let toastTimer = null;
 
   // Pointer & IME tracking
-  let pointerDownBtn = null;
+  const activeButtons = new Set();
   let lastMoveSentAt = 0;
   let imeComposing = false;
+  let lastCompositionEndAt = 0;
 
   async function sidecarPost(path, payload) {
     if (window.sidecar?.fetch) {
@@ -71,20 +83,32 @@
     return await sidecarPost('/api/daemon', { method, path, body });
   }
 
-  function wsSend(obj) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(obj));
-      return true;
-    }
-    return false;
+  function wsSend(obj, checkBackpressure = false) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    if (checkBackpressure && ws.bufferedAmount > 8192) return true; // Drop high-freq move under backpressure
+    ws.send(JSON.stringify(obj));
+    return true;
   }
 
-  function showToast(msg) {
-    podMeta.textContent = msg;
+  function showToast(msg, durationMs = 2600) {
+    if (!toastBanner) {
+      podMeta.textContent = msg;
+      return;
+    }
+    toastBanner.textContent = String(msg || '');
+    toastBanner.classList.remove('hidden');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastBanner.classList.add('hidden'), durationMs);
   }
 
   function currentPod() {
     return pods.find((p) => p.pod_id === selectedPodId) || null;
+  }
+
+  function clearStreamCanvas() {
+    if (streamCanvas.width && streamCanvas.height) {
+      streamCtx.clearRect(0, 0, streamCanvas.width, streamCanvas.height);
+    }
   }
 
   function syncWsSubscription() {
@@ -92,12 +116,13 @@
     if (!selectedPodId || wallMode || annotator.isAnnotating() || document.hidden) {
       wsSend({ action: 'unsubscribe' });
     } else {
+      lastFrameAt = 0;
       wsSend({
         action: 'subscribe',
         pod_id: selectedPodId,
-        fps: 60,
-        max_width: 1280,
-        quality: 78,
+        fps: highQuality ? 60 : 30,
+        max_width: highQuality ? 1920 : 1280,
+        quality: highQuality ? 90 : 80,
       });
     }
   }
@@ -141,17 +166,37 @@
     }
   }
 
-  function connectWebSocket() {
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  async function refreshWsConfig() {
     try {
-      const sock = new WebSocket(`ws://127.0.0.1:${wsPort}`);
+      const cfg = await sidecarPost('/api/ws-config', {});
+      if (cfg?.ws_port) wsPort = Number(cfg.ws_port);
+      if (typeof cfg?.token === 'string') wsToken = cfg.token;
+    } catch {}
+  }
+
+  function scheduleWsReconnect() {
+    clearTimeout(wsReconnectTimer);
+    if (document.hidden) return;
+    const delay = wsReconnectDelay;
+    wsReconnectDelay = Math.min(10000, Math.round(wsReconnectDelay * 1.5));
+    wsReconnectTimer = setTimeout(connectWebSocket, delay);
+  }
+
+  async function connectWebSocket() {
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+    if (document.hidden) return;
+    await refreshWsConfig();
+    try {
+      const qs = wsToken ? `?token=${encodeURIComponent(wsToken)}` : '';
+      const sock = new WebSocket(`ws://127.0.0.1:${wsPort}/${qs}`);
       sock.binaryType = 'arraybuffer';
       ws = sock;
 
       sock.onopen = () => {
         wsConnected = true;
+        wsReconnectDelay = 1500;
         statusDot.className = 'dot online';
-        fpsBadge.textContent = 'LIVE · DXGI';
+        fpsBadge.textContent = 'LIVE · WS';
         syncWsSubscription();
       };
 
@@ -174,6 +219,14 @@
                 p.human_locked = msg.data.human_locked;
                 updateInfoStrip();
               }
+            } else if (msg.event === 'pod_closed') {
+              if (msg.pod_id === selectedPodId) {
+                clearStreamCanvas();
+                showToast(`Pod ${msg.pod_id} 已關閉`);
+                refreshPods();
+              }
+            } else if (msg.event === 'error' && msg.error) {
+              showToast(`操作失敗：${msg.error}`, 3500);
             }
           } catch {}
         }
@@ -184,8 +237,7 @@
           wsConnected = false;
           ws = null;
           fpsBadge.textContent = 'HTTP';
-          clearTimeout(wsReconnectTimer);
-          wsReconnectTimer = setTimeout(connectWebSocket, 1500);
+          scheduleWsReconnect();
         }
       };
 
@@ -194,17 +246,17 @@
       };
     } catch {
       wsConnected = false;
-      clearTimeout(wsReconnectTimer);
-      wsReconnectTimer = setTimeout(connectWebSocket, 2000);
+      scheduleWsReconnect();
     }
   }
 
   const annotator = window.initAgentPodAnnotator({
     streamCanvas,
     annotCanvas,
+    canEnter: () => !wallMode,
     onModeChange: (isAnnot) => {
       syncWsSubscription();
-      if (isAnnot) showToast('標註模式：畫面已凍結，畫完可複製或點「💬 問 AI」');
+      if (isAnnot) showToast('標註模式：畫面已凍結，畫完可複製或點「💬 問 AI」（按 Esc 退出）', 3200);
       else updateInfoStrip();
     },
     getPodContext: () => {
@@ -222,10 +274,11 @@
   function updateInfoStrip() {
     const p = currentPod();
     if (!p) {
-      podMeta.textContent = pods.length ? '請選擇一個 Pod' : '尚無執行中的 Pod（點 + Pod 建立）';
+      podMeta.textContent = pods.length ? '請選擇一個 Pod' : '尚無執行中的 Pod（點左上角 + Pod 建立）';
       takeoverBanner.classList.add('hidden');
       btnHumanLock.classList.remove('locked');
       btnHumanLock.textContent = '✋ 接管';
+      btnHumanLock.setAttribute('aria-pressed', 'false');
       return;
     }
     const r = p.slot?.rect || [0, 0, 0, 0];
@@ -235,32 +288,57 @@
       takeoverBanner.classList.remove('hidden');
       btnHumanLock.classList.add('locked');
       btnHumanLock.textContent = '🔒 接管中';
+      btnHumanLock.setAttribute('aria-pressed', 'true');
     } else {
       takeoverBanner.classList.add('hidden');
       btnHumanLock.classList.remove('locked');
       btnHumanLock.textContent = '✋ 接管';
+      btnHumanLock.setAttribute('aria-pressed', 'false');
     }
   }
 
   async function refreshPods() {
-    const res = await daemonApi('GET', '/pods');
-    if (Array.isArray(res)) {
-      statusDot.className = 'dot online';
-      const prevSelected = selectedPodId;
-      pods = res;
-      if (!pods.find((p) => p.pod_id === selectedPodId)) {
-        selectedPodId = pods[0]?.pod_id || '';
+    if (refreshInFlight) return;
+    refreshInFlight = true;
+    try {
+      const res = await daemonApi('GET', '/pods');
+      if (Array.isArray(res)) {
+        statusDot.className = 'dot online';
+        const prevSelected = selectedPodId;
+        pods = res;
+        if (!pods.find((p) => p.pod_id === selectedPodId)) {
+          selectedPodId = pods[0]?.pod_id || '';
+          if (prevSelected && selectedPodId !== prevSelected) clearStreamCanvas();
+        }
+        const sig = pods.map((p) => `${p.pod_id}|${p.box_name}|${p.window_count}`).join(';') + `::${selectedPodId}`;
+        if (sig !== lastSelectSignature) {
+          lastSelectSignature = sig;
+          podSelect.replaceChildren();
+          if (pods.length) {
+            for (const p of pods) {
+              const opt = document.createElement('option');
+              opt.value = String(p.pod_id || '');
+              opt.textContent = `${p.pod_id} (${p.box_name}) [${p.window_count}]`;
+              if (p.pod_id === selectedPodId) opt.selected = true;
+              podSelect.appendChild(opt);
+            }
+          } else {
+            const opt = document.createElement('option');
+            opt.value = '';
+            opt.textContent = '(無執行中 Pod)';
+            podSelect.appendChild(opt);
+          }
+        }
+        emptyHint.classList.toggle('hidden', Boolean(selectedPodId));
+        if (!annotator.isAnnotating()) updateInfoStrip();
+        if (selectedPodId !== prevSelected) syncWsSubscription();
+        if (wallMode) await renderWall();
+      } else {
+        statusDot.className = 'dot offline';
+        podMeta.textContent = `Daemon 連線中或未啟動：${res?.error || ''}`;
       }
-      podSelect.innerHTML = pods.length
-        ? pods.map((p) => `<option value="${p.pod_id}" ${p.pod_id === selectedPodId ? 'selected' : ''}>${p.pod_id} (${p.box_name}) [${p.window_count}]</option>`).join('')
-        : '<option value="">(無執行中 Pod)</option>';
-      emptyHint.classList.toggle('hidden', Boolean(selectedPodId));
-      if (!annotator.isAnnotating()) updateInfoStrip();
-      if (selectedPodId !== prevSelected) syncWsSubscription();
-      if (wallMode) await renderWall();
-    } else {
-      statusDot.className = 'dot offline';
-      podMeta.textContent = `Daemon 連線中或未啟動：${res?.error || ''}`;
+    } finally {
+      refreshInFlight = false;
     }
   }
 
@@ -268,11 +346,13 @@
     if (wsConnected || document.hidden || fallbackInFlight || wallMode || annotator.isAnnotating() || !selectedPodId) return;
     fallbackInFlight = true;
     try {
+      const mw = highQuality ? 1920 : 1280;
+      const q = highQuality ? 90 : 80;
       const res = await daemonApi(
         'GET',
-        `/pods/${encodeURIComponent(selectedPodId)}/screenshot?format=JPEG&max_width=1280`
+        `/pods/${encodeURIComponent(selectedPodId)}/screenshot?format=JPEG&max_width=${mw}&quality=${q}`
       );
-      if (res?.ok && res.base64 && !annotator.isAnnotating()) {
+      if (res?.ok && typeof res.base64 === 'string' && !annotator.isAnnotating()) {
         const bin = atob(res.base64);
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -286,47 +366,90 @@
     }
   }
 
+  // Diff-based Wall View update (zero DOM flicker, zero XSS via strict textContent)
   async function renderWall() {
+    const seq = ++wallRenderSeq;
     if (!pods.length) {
-      wallView.innerHTML = '<div class="empty-hint" style="position:static">尚無執行中的 Pod</div>';
+      wallView.replaceChildren();
+      const empty = document.createElement('div');
+      empty.className = 'empty-hint';
+      empty.style.position = 'static';
+      empty.textContent = '尚無執行中的 Pod';
+      wallView.appendChild(empty);
       return;
     }
-    const cards = await Promise.all(
+
+    const shots = await Promise.all(
       pods.map(async (p) => {
-        let imgSrc = '';
         try {
-          const res = await daemonApi('GET', `/pods/${encodeURIComponent(p.pod_id)}/screenshot?format=JPEG&max_width=480`);
-          if (res?.ok && res.base64) imgSrc = `data:${res.mime || 'image/jpeg'};base64,${res.base64}`;
+          const res = await daemonApi('GET', `/pods/${encodeURIComponent(p.pod_id)}/screenshot?format=JPEG&max_width=480&quality=75`);
+          if (res?.ok && typeof res.base64 === 'string' && /^[A-Za-z0-9+/=]+$/.test(res.base64)) {
+            const safeMime = res.mime === 'image/png' ? 'image/png' : 'image/jpeg';
+            return `data:${safeMime};base64,${res.base64}`;
+          }
         } catch {}
-        const title = p.windows?.[0]?.title || '(無視窗)';
-        return `
-          <div class="wall-card" data-pod="${p.pod_id}">
-            <div class="wall-card-head">
-              <span>${p.pod_id}</span>
-              <span class="meta-text">${p.slot?.slot_id || ''}</span>
-            </div>
-            ${imgSrc ? `<img src="${imgSrc}" alt="${p.pod_id}" />` : '<div style="height:120px;background:#000"></div>'}
-            <div class="wall-card-foot">${title}</div>
-          </div>`;
+        return '';
       })
     );
-    wallView.innerHTML = cards.join('');
+    if (seq !== wallRenderSeq || !wallMode) return;
+
+    // Remove empty placeholder if present
+    const emptyEl = wallView.querySelector('.empty-hint');
+    if (emptyEl) emptyEl.remove();
+
+    const activeIds = new Set(pods.map((p) => String(p.pod_id || '')));
     wallView.querySelectorAll('.wall-card').forEach((card) => {
-      card.addEventListener('click', () => {
-        selectedPodId = card.dataset.pod;
-        podSelect.value = selectedPodId;
-        wallMode = false;
-        singleView.classList.remove('hidden');
-        wallView.classList.add('hidden');
-        btnViewMode.classList.remove('active');
-        updateInfoStrip();
-        syncWsSubscription();
-        pullFallbackFrame();
-      });
+      if (!activeIds.has(card.dataset.pod || '')) card.remove();
+    });
+
+    pods.forEach((p, idx) => {
+      const pid = String(p.pod_id || '');
+      const imgSrc = shots[idx];
+      let card = Array.from(wallView.children).find((el) => el.dataset?.pod === pid);
+      if (!card) {
+        card = document.createElement('div');
+        card.className = 'wall-card';
+        card.dataset.pod = pid;
+
+        const head = document.createElement('div');
+        head.className = 'wall-card-head';
+        const idSpan = document.createElement('span');
+        const slotSpan = document.createElement('span');
+        slotSpan.className = 'meta-text';
+        head.append(idSpan, slotSpan);
+
+        const img = document.createElement('img');
+        img.alt = pid;
+
+        const foot = document.createElement('div');
+        foot.className = 'wall-card-foot';
+
+        card.append(head, img, foot);
+        card.addEventListener('click', () => {
+          selectedPodId = pid;
+          podSelect.value = selectedPodId;
+          wallMode = false;
+          singleView.classList.remove('hidden');
+          wallView.classList.add('hidden');
+          btnViewMode.classList.remove('active');
+          btnViewMode.setAttribute('aria-pressed', 'false');
+          clearStreamCanvas();
+          updateInfoStrip();
+          syncWsSubscription();
+          pullFallbackFrame();
+        });
+        wallView.appendChild(card);
+      }
+
+      const [head, img, foot] = card.children;
+      head.children[0].textContent = pid;
+      head.children[1].textContent = String(p.slot?.slot_id || '');
+      if (imgSrc) img.src = imgSrc;
+      foot.textContent = String(p.windows?.[0]?.title || '(無視窗)');
     });
   }
 
-  // --- Ultra-Low-Latency Direct Human Mouse & Keyboard Takeover over WebSocket ---
+  // --- Ultra-Low-Latency Direct Human Mouse & Keyboard Takeover ---
   function eventToUV(ev) {
     const rect = streamCanvas.getBoundingClientRect();
     const u = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width)));
@@ -340,17 +463,45 @@
     return 'left';
   }
 
+  function focusImeSink() {
+    if (imeSink) imeSink.focus({ preventScroll: true });
+    else canvasStage.focus();
+  }
+
+  function releaseAllHeldButtons() {
+    if (!activeButtons.size || !selectedPodId) {
+      activeButtons.clear();
+      return;
+    }
+    const btns = Array.from(activeButtons);
+    activeButtons.clear();
+    for (const btn of btns) {
+      if (!wsSend({ action: 'mouse_up', pod_id: selectedPodId, u: 0.5, v: 0.5, button: btn, source: 'human' })) {
+        daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/mouse-up`, {
+          u: 0.5, v: 0.5, button: btn, source: 'human',
+        });
+      }
+    }
+  }
+
+  // Clicking anywhere in canvasStage (even black letterbox) forwards focus to imeSink
+  canvasStage.addEventListener('focus', focusImeSink);
+  canvasStage.addEventListener('pointerdown', (ev) => {
+    if (ev.target === canvasStage && !annotator.isAnnotating() && selectedPodId) {
+      focusImeSink();
+    }
+  });
+
   streamCanvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
 
   streamCanvas.addEventListener('pointerdown', (ev) => {
     if (annotator.isAnnotating() || !selectedPodId) return;
     ev.preventDefault();
-    if (imeSink) imeSink.focus({ preventScroll: true });
-    else canvasStage.focus();
-    streamCanvas.setPointerCapture(ev.pointerId);
+    focusImeSink();
+    try { streamCanvas.setPointerCapture(ev.pointerId); } catch {}
     const { u, v } = eventToUV(ev);
     const btn = buttonName(ev.button);
-    pointerDownBtn = btn;
+    activeButtons.add(btn);
     if (!wsSend({ action: 'mouse_down', pod_id: selectedPodId, u, v, button: btn, source: 'human' })) {
       daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/mouse-down`, {
         u, v, button: btn, source: 'human',
@@ -361,13 +512,12 @@
   streamCanvas.addEventListener('pointermove', (ev) => {
     if (annotator.isAnnotating() || !selectedPodId) return;
     const now = performance.now();
-    // 60Hz smooth hover & drag when WebSocket is connected; throttle hover over HTTP fallback
-    const minInterval = wsConnected ? 16 : (pointerDownBtn ? 35 : 999999);
+    const minInterval = wsConnected ? 16 : (activeButtons.size ? 35 : 999999);
     if (now - lastMoveSentAt < minInterval) return;
     lastMoveSentAt = now;
     const { u, v } = eventToUV(ev);
-    if (!wsSend({ action: 'mouse_move', pod_id: selectedPodId, u, v, source: 'human' })) {
-      if (pointerDownBtn) {
+    if (!wsSend({ action: 'mouse_move', pod_id: selectedPodId, u, v, source: 'human' }, true)) {
+      if (activeButtons.size) {
         daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/move`, {
           u, v, source: 'human',
         });
@@ -376,9 +526,16 @@
   });
 
   function releasePointer(ev) {
-    if (!pointerDownBtn || !selectedPodId) return;
-    const btn = pointerDownBtn;
-    pointerDownBtn = null;
+    if (!selectedPodId) {
+      activeButtons.clear();
+      return;
+    }
+    const btn = buttonName(ev.button);
+    if (!activeButtons.has(btn)) return;
+    activeButtons.delete(btn);
+    if (ev.pointerId !== undefined) {
+      try { streamCanvas.releasePointerCapture(ev.pointerId); } catch {}
+    }
     const { u, v } = eventToUV(ev);
     if (!wsSend({ action: 'mouse_up', pod_id: selectedPodId, u, v, button: btn, source: 'human' })) {
       daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/mouse-up`, {
@@ -387,13 +544,17 @@
     }
   }
   streamCanvas.addEventListener('pointerup', releasePointer);
-  streamCanvas.addEventListener('pointercancel', releasePointer);
+  streamCanvas.addEventListener('pointercancel', releaseAllHeldButtons);
+  streamCanvas.addEventListener('lostpointercapture', releaseAllHeldButtons);
+  window.addEventListener('blur', releaseAllHeldButtons);
 
   streamCanvas.addEventListener('wheel', (ev) => {
     if (annotator.isAnnotating() || !selectedPodId) return;
+    if (ev.deltaY === 0) return; // Ignore pure horizontal wheel events
     ev.preventDefault();
     const { u, v } = eventToUV(ev);
-    const delta = ev.deltaY < 0 ? 120 : -120;
+    const mag = Math.min(360, Math.max(60, Math.round(Math.abs(ev.deltaY) * 1.2)));
+    const delta = ev.deltaY < 0 ? mag : -mag;
     if (!wsSend({ action: 'wheel', pod_id: selectedPodId, u, v, delta, source: 'human' })) {
       daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/wheel`, {
         u, v, delta, source: 'human',
@@ -406,6 +567,15 @@
     Delete: 'delete', Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown',
     ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', ' ': 'space',
   };
+
+  // Windows Bopomofo/CJK IME full-width punctuation hotkeys: let OS IME handle these!
+  const IME_PUNCT_CODES = new Set(['Comma', 'Period', 'Semicolon', 'Quote', 'Slash', 'BracketLeft', 'BracketRight']);
+
+  function codeToComboKey(ev) {
+    if (/^Key([A-Z])$/.test(ev.code)) return ev.code.slice(3).toLowerCase();
+    if (/^Digit([0-9])$/.test(ev.code)) return ev.code.slice(5);
+    return ev.key.toLowerCase();
+  }
 
   function sendTextToPod(text) {
     if (!text || !selectedPodId) return;
@@ -429,6 +599,13 @@
     // Allow OS Chinese/CJK IME (Bopomofo/Pinyin/Cangjie) to compose freely!
     if (ev.isComposing || imeComposing || ev.key === 'Process' || ev.keyCode === 229) return;
     if (['Control', 'Shift', 'Alt', 'Meta'].includes(ev.key)) return;
+    // Let Windows CJK IME handle Ctrl+, / Ctrl+. / Ctrl+; full-width punctuation
+    if (ev.ctrlKey && !ev.altKey && !ev.shiftKey && IME_PUNCT_CODES.has(ev.code)) return;
+    // Guard against duplicate Enter immediately following IME compositionend commit
+    if (ev.key === 'Enter' && (performance.now() - lastCompositionEndAt) < 55) {
+      ev.preventDefault();
+      return;
+    }
 
     const mapped = SPECIAL_KEY_MAP[ev.key] || (/^F([1-9]|1[0-2])$/.test(ev.key) ? ev.key.toLowerCase() : null);
     if (ev.ctrlKey || ev.altKey || mapped) {
@@ -437,18 +614,15 @@
       if (ev.ctrlKey) parts.push('ctrl');
       if (ev.altKey) parts.push('alt');
       if (ev.shiftKey) parts.push('shift');
-      parts.push(mapped || ev.key.toLowerCase());
+      parts.push(mapped || codeToComboKey(ev));
       const combo = parts.join('+');
       if (!wsSend({ action: 'hotkey', pod_id: selectedPodId, combo, source: 'human' })) {
         daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/hotkey`, { combo, source: 'human' })
           .then(pullFallbackFrame);
       }
-    } else if (ev.key.length === 1) {
-      // Let non-ASCII / IME pass to input/composition; handle pure ASCII directly for minimal latency
-      if (ev.key.charCodeAt(0) < 128) {
-        ev.preventDefault();
-        sendTextToPod(ev.key);
-      }
+    } else if (ev.key.length === 1 && ev.key.charCodeAt(0) < 128) {
+      ev.preventDefault();
+      sendTextToPod(ev.key);
     }
   }
 
@@ -461,7 +635,9 @@
     });
     imeSink.addEventListener('compositionend', (ev) => {
       imeComposing = false;
-      const committed = ev.data || imeSink.value;
+      lastCompositionEndAt = performance.now();
+      // Only trust ev.data (empty on Esc cancel so unfinished Bopomofo never leaks into Pod!)
+      const committed = typeof ev.data === 'string' ? ev.data : '';
       imeSink.value = '';
       if (committed) sendTextToPod(committed);
     });
@@ -473,20 +649,28 @@
         sendTextToPod(val);
       }
     });
+    imeSink.addEventListener('blur', () => {
+      imeComposing = false;
+      imeSink.value = '';
+    });
   }
 
   // --- Toolbar & Quick Controls ---
   podSelect.addEventListener('change', () => {
+    if (annotator.isAnnotating()) annotator.exit();
     selectedPodId = podSelect.value;
     filesDrawer.classList.add('hidden');
+    clearStreamCanvas();
     updateInfoStrip();
     syncWsSubscription();
     pullFallbackFrame();
   });
 
   btnViewMode.addEventListener('click', () => {
+    if (annotator.isAnnotating()) annotator.exit();
     wallMode = !wallMode;
     btnViewMode.classList.toggle('active', wallMode);
+    btnViewMode.setAttribute('aria-pressed', wallMode ? 'true' : 'false');
     singleView.classList.toggle('hidden', wallMode);
     wallView.classList.toggle('hidden', !wallMode);
     syncWsSubscription();
@@ -494,16 +678,49 @@
     else pullFallbackFrame();
   });
 
+  btnQuality.addEventListener('click', () => {
+    highQuality = !highQuality;
+    btnQuality.textContent = highQuality ? '1080p' : '720p';
+    syncWsSubscription();
+    showToast(highQuality ? '已切換原生 1080p · 60 FPS 高畫質' : '已切換 720p · 30 FPS 節能串流');
+  });
+
   btnNewPod.addEventListener('click', async () => {
+    btnNewPod.disabled = true;
     showToast('正在建立新 AgentPod...');
-    const res = await daemonApi('POST', '/pods', {});
-    if (res?.pod_id) {
-      selectedPodId = res.pod_id;
-      await refreshPods();
-      syncWsSubscription();
-      showToast(`已建立 ${res.pod_id} (${res.box_name})`);
-    } else {
-      showToast(`建立失敗：${res?.error || 'unknown'}`);
+    try {
+      const res = await daemonApi('POST', '/pods', {});
+      if (res?.pod_id) {
+        selectedPodId = res.pod_id;
+        clearStreamCanvas();
+        await refreshPods();
+        syncWsSubscription();
+        showToast(`已建立 ${res.pod_id} (${res.box_name})`);
+      } else {
+        showToast(`建立失敗：${res?.error || 'unknown'}`);
+      }
+    } finally {
+      btnNewPod.disabled = false;
+    }
+  });
+
+  btnDestroyPod.addEventListener('click', async () => {
+    const p = currentPod();
+    if (!p) return;
+    if (!confirm(`確定要終止並釋放 Pod「${p.pod_id}」（${p.box_name}）嗎？\n（沙盒內已設定的瀏覽器 Profile 檔案將保留）`)) return;
+    btnDestroyPod.disabled = true;
+    try {
+      const res = await daemonApi('DELETE', `/pods/${encodeURIComponent(p.pod_id)}`);
+      if (res?.ok) {
+        if (annotator.isAnnotating()) annotator.exit();
+        clearStreamCanvas();
+        showToast(`已關閉 Pod ${p.pod_id}`);
+        await refreshPods();
+      } else {
+        showToast(`關閉失敗：${res?.error || 'unknown'}`);
+      }
+    } finally {
+      btnDestroyPod.disabled = false;
     }
   });
 
@@ -566,25 +783,63 @@
     }
     const res = await daemonApi('GET', `/pods/${encodeURIComponent(selectedPodId)}/files`);
     if (res?.ok) {
-      const all = [...(res.work_files || []), ...(res.sandbox_files || [])].slice(0, 15);
-      filesDrawer.innerHTML = [
-        `<div class="file-row"><span>工作區直通目錄：</span><span class="file-path">${res.work_dir}</span></div>`,
-        ...(all.length
-          ? all.map((f) => `<div class="file-row"><span class="file-path">[${f.source}] ${f.host_path}</span><span>${f.size} B</span></div>`)
-          : ['<div class="file-row"><span>(尚無產出檔案)</span></div>']),
-      ].join('');
+      const combined = [...(res.work_files || []), ...(res.sandbox_files || [])];
+      const shown = combined.slice(0, 20);
+      filesDrawer.replaceChildren();
+
+      const headerRow = document.createElement('div');
+      headerRow.className = 'file-row';
+      const lbl = document.createElement('span');
+      lbl.textContent = '工作區直通目錄：';
+      const dirSpan = document.createElement('span');
+      dirSpan.className = 'file-path';
+      dirSpan.textContent = String(res.work_dir || '');
+      headerRow.append(lbl, dirSpan);
+      filesDrawer.appendChild(headerRow);
+
+      if (shown.length) {
+        for (const f of shown) {
+          const row = document.createElement('div');
+          row.className = 'file-row';
+          const fp = document.createElement('span');
+          fp.className = 'file-path';
+          fp.textContent = `[${f.source}] ${f.host_path}`;
+          const sz = document.createElement('span');
+          sz.textContent = `${f.size} B`;
+          row.append(fp, sz);
+          filesDrawer.appendChild(row);
+        }
+        if (combined.length > shown.length) {
+          const more = document.createElement('div');
+          more.className = 'file-row';
+          more.textContent = `... 另有 ${combined.length - shown.length} 個檔案（請用 pod_files 查詢完整清單）`;
+          filesDrawer.appendChild(more);
+        }
+      } else {
+        const emptyRow = document.createElement('div');
+        emptyRow.className = 'file-row';
+        const sp = document.createElement('span');
+        sp.textContent = '(尚無產出檔案)';
+        emptyRow.appendChild(sp);
+        filesDrawer.appendChild(emptyRow);
+      }
       filesDrawer.classList.remove('hidden');
+    } else {
+      showToast(`讀取檔案清單失敗：${res?.error || 'unknown'}`);
     }
   });
 
   document.addEventListener('visibilitychange', () => {
     syncWsSubscription();
-    if (!document.hidden) refreshPods();
+    if (!document.hidden) {
+      refreshPods();
+      if (!wsConnected) connectWebSocket();
+    }
   });
 
-  // Update IDLE badge when DXGI is event-driven and screen hasn't changed for >1.5s
+  // Show IDLE badge only after at least 1 frame arrived and screen has stayed static >1.5s
   setInterval(() => {
-    if (wsConnected && selectedPodId && !wallMode && !annotator.isAnnotating() && !document.hidden) {
+    if (wsConnected && lastFrameAt > 0 && selectedPodId && !wallMode && !annotator.isAnnotating() && !document.hidden) {
       if (performance.now() - lastFrameAt > 1500) {
         fpsBadge.textContent = `IDLE · ${wsBackend.toUpperCase()}`;
         frameCount = 0;
@@ -593,12 +848,8 @@
     }
   }, 1000);
 
-  // Discover dynamic WS port from daemon /health, then open persistent WebSocket
   async function bootstrap() {
-    try {
-      const h = await daemonApi('GET', '/health');
-      if (h?.ws_port) wsPort = Number(h.ws_port);
-    } catch {}
+    await refreshWsConfig();
     await refreshPods();
     connectWebSocket();
   }

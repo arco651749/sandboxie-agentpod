@@ -3,7 +3,8 @@ Unified CLI for AgentPod Daemon (http://127.0.0.1:48380).
 Usage: python.exe -X utf8 -m agentpod.cli <command> ...
 """
 import sys
-sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 
 import argparse
 import base64
@@ -13,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .auth import extract_port_from_url, load_token
 from .server import run_server
 
 DEFAULT_URL = os.environ.get("AGENTPOD_URL", "http://127.0.0.1:48380")
@@ -22,6 +24,9 @@ def api_request(base_url: str, method: str, path: str, payload: dict | None = No
     url = base_url.rstrip("/") + path
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
+    tok = load_token(extract_port_from_url(base_url, 48380))
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
@@ -182,75 +187,75 @@ def main():
         else:
             if not args.pod_id:
                 raise SystemExit("Specify pod_id or --all")
-            res = api_request(base, "DELETE", f"/pods/{urllib.parse.quote(args.pod_id)}{q}")
+            res = api_request(base, "DELETE", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}{q}")
     elif args.cmd == "launch":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/launch", {
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/launch", {
             "exe": args.exe, "args": args.args, "wait_window_sec": args.wait
         })
     elif args.cmd == "chrome":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/launch-chrome", {
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/launch-chrome", {
             "url": args.target_url, "profile": args.profile
         })
     elif args.cmd == "windows":
-        res = api_request(base, "GET", f"/pods/{urllib.parse.quote(args.pod_id)}/windows")
+        res = api_request(base, "GET", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/windows")
     elif args.cmd == "focus":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/focus", {"hwnd": args.hwnd})
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/focus", {"hwnd": args.hwnd})
     elif args.cmd == "click":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/click", {
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/click", {
             "u": args.u, "v": args.v, "button": args.button, "double": args.double, "hwnd": args.hwnd
         })
     elif args.cmd == "drag":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/drag", {
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/drag", {
             "u1": args.u1, "v1": args.v1, "u2": args.u2, "v2": args.v2,
             "button": args.button, "steps": args.steps, "duration": args.duration, "hwnd": args.hwnd
         })
     elif args.cmd == "wheel":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/wheel", {
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/wheel", {
             "u": args.u, "v": args.v, "delta": args.delta, "hwnd": args.hwnd
         })
     elif args.cmd == "type":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/type", {
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/type", {
             "text": args.text, "hwnd": args.hwnd
         })
     elif args.cmd == "paste":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/paste", {
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/paste", {
             "text": args.text, "hwnd": args.hwnd
         })
     elif args.cmd == "hotkey":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/hotkey", {
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/hotkey", {
             "combo": args.combo, "hwnd": args.hwnd
         })
     elif args.cmd == "clip-get":
-        res = api_request(base, "GET", f"/pods/{urllib.parse.quote(args.pod_id)}/clipboard")
+        res = api_request(base, "GET", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/clipboard")
     elif args.cmd == "clip-set":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/clipboard", {"text": args.text})
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/clipboard", {"text": args.text})
     elif args.cmd == "screenshot":
         qs = urllib.parse.urlencode({k: v for k, v in [("max_width", args.max_width), ("hwnd", args.hwnd)] if v})
-        res = api_request(base, "GET", f"/pods/{urllib.parse.quote(args.pod_id)}/screenshot?{qs}")
+        res = api_request(base, "GET", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/screenshot?{qs}")
         img_bytes = base64.b64decode(res["base64"])
         os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
         with open(args.output, "wb") as f:
             f.write(img_bytes)
         res = {"ok": True, "path": args.output, "width": res["width"], "height": res["height"]}
     elif args.cmd == "uia":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/uia", {
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/uia", {
             "filter": args.filter, "hwnd": args.hwnd
         })
     elif args.cmd == "act":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/uia/act", {
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/uia/act", {
             "ref": args.ref, "button": args.button, "double": args.double
         })
     elif args.cmd == "fill":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/uia/fill", {
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/uia/fill", {
             "ref": args.ref, "text": args.text, "submit": args.submit
         })
     elif args.cmd == "files":
         qs = urllib.parse.urlencode({
             k: v for k, v in [("ext", args.ext), ("include_cache", "1" if args.include_cache else None)] if v
         })
-        res = api_request(base, "GET", f"/pods/{urllib.parse.quote(args.pod_id)}/files?{qs}")
+        res = api_request(base, "GET", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/files?{qs}")
     elif args.cmd == "export":
-        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/export", {
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id, safe='')}/export", {
             "sandbox_path": args.sandbox_path, "host_dest": args.host_dest
         })
     else:

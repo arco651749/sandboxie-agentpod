@@ -72,9 +72,16 @@ if ($Restore) {
     Write-Host "[3/4] Deployed AgentPod SbieDll.dll -> $targetDll"
 
     # Provision [AgentPod_1] .. [AgentPod_$PodCount] pool sections in Sandboxie.ini
-    # Actual Virtual Monitor / Tile coordinates are assigned dynamically by AgentPod Daemon via SHM.
-    $iniContent = Get-Content -Path $IniPath -Raw -Encoding Unicode
-    $iniContent = [regex]::Replace($iniContent, "(?ms)\r?\n\[AgentPod_\d+\].*?(?=\r?\n\[|\z)", "")
+    # Detect existing file encoding (UTF-16LE BOM vs UTF-8) and back up Sandboxie.ini before modifying.
+    Copy-Item -Path $IniPath -Destination "$IniPath.bak" -Force
+    $rawBytes = [System.IO.File]::ReadAllBytes($IniPath)
+    $isUtf16Le = ($rawBytes.Length -ge 2 -and $rawBytes[0] -eq 0xFF -and $rawBytes[1] -eq 0xFE)
+    $iniEncoding = if ($isUtf16Le) { [System.Text.Encoding]::Unicode } else { New-Object System.Text.UTF8Encoding($false) }
+    $iniContent = $iniEncoding.GetString($rawBytes)
+    if ($iniContent.Length -gt 0 -and [int]$iniContent[0] -eq 0xFEFF) {
+        $iniContent = $iniContent.Substring(1)
+    }
+    $iniContent = [regex]::Replace($iniContent, "(?ms)(?:^|\r?\n)\[AgentPod_\d+\][^\r\n]*(?:\r?\n(?!\[)[^\r\n]*)*", "")
 
     $sb = New-Object System.Text.StringBuilder
     for ($i = 1; $i -le $PodCount; $i++) {
@@ -88,6 +95,7 @@ if ($Restore) {
         [void]$sb.AppendLine("Enabled=y")
         [void]$sb.AppendLine("ConfigLevel=10")
         [void]$sb.AppendLine("AgentPod=y")
+        [void]$sb.AppendLine("OpenClipboard=n")
         [void]$sb.AppendLine("HideMessage=2189")
         [void]$sb.AppendLine("OpenFilePath=$podWorkDir\*")
         [void]$sb.AppendLine("OpenIpcPath=*\BaseNamedObjects*\SbieAgentPod_$box")
@@ -95,8 +103,9 @@ if ($Restore) {
         [void]$sb.AppendLine("Template=LingerPrograms")
         [void]$sb.AppendLine("Template=SkipHook")
     }
-    Set-Content -Path $IniPath -Value ($iniContent.TrimEnd() + "`r`n" + $sb.ToString().TrimStart()) -Encoding Unicode
-    Write-Host "[3/4] Provisioned $PodCount AgentPod boxes (AgentPod_1..AgentPod_$PodCount) with OpenFilePath=$WorkRoot\<Box>\*"
+    $finalIni = $iniContent.TrimEnd() + "`r`n" + $sb.ToString().TrimStart()
+    [System.IO.File]::WriteAllText($IniPath, $finalIni, $iniEncoding)
+    Write-Host "[3/4] Provisioned $PodCount AgentPod boxes (AgentPod_1..AgentPod_$PodCount) with OpenClipboard=n & OpenFilePath=$WorkRoot\<Box>\*"
 }
 
 Write-Host "[4/4] Starting SbieSvc and reloading configuration..."

@@ -1,5 +1,5 @@
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -12,13 +12,33 @@ const app = new SidecarApp();
 
 const DAEMON_PORT = Number(process.env.AGENTPOD_PORT || 48380);
 const DAEMON_URL = `http://127.0.0.1:${DAEMON_PORT}`;
-const AGENTPOD_REPO = process.env.AGENTPOD_REPO || 'D:\\AntiGravity\\sandboxie-plus';
+const CANDIDATE_REPO = resolve(HERE, '..', '..', '..');
+const AGENTPOD_REPO =
+  process.env.AGENTPOD_REPO ||
+  (existsSync(join(CANDIDATE_REPO, 'agentpod', 'server.py'))
+    ? CANDIDATE_REPO
+    : 'D:\\AntiGravity\\sandboxie-plus');
 const PYTHON_EXE = process.env.AGENTPOD_PYTHON || 'python.exe';
 
+const ALLOWED_METHODS = new Set(['GET', 'POST', 'DELETE']);
+const MAX_BASE64_LEN = 20 * 1024 * 1024; // 20 MiB cap for annotated PNG uploads
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
 let daemonProcess = null;
+let daemonStarting = false;
 let consecutiveFastExits = 0;
 let lastSpawnAt = 0;
 const MAX_FAST_EXIT_RETRIES = 5;
+
+function readDaemonToken() {
+  if (process.env.AGENTPOD_TOKEN) return process.env.AGENTPOD_TOKEN.trim();
+  const base = process.env.LOCALAPPDATA || homedir();
+  const tokPath = join(base, 'AgentPod', `daemon_${DAEMON_PORT}.token`);
+  try {
+    if (existsSync(tokPath)) return readFileSync(tokPath, 'utf8').trim();
+  } catch {}
+  return '';
+}
 
 async function isDaemonAlive() {
   try {
@@ -30,24 +50,30 @@ async function isDaemonAlive() {
 }
 
 async function startDaemon(isManual = false) {
-  if (isManual) {
-    consecutiveFastExits = 0;
-    if (daemonProcess && !daemonProcess.killed) {
-      try { daemonProcess.kill(); } catch {}
-      daemonProcess = null;
-      await new Promise((r) => setTimeout(r, 500));
-    }
-  } else if (await isDaemonAlive()) {
-    console.log(`[AgentPod Sidecar] Reuse already-running AgentPod Daemon at ${DAEMON_URL}`);
-    return;
-  }
-
-  if (daemonProcess && !daemonProcess.killed) return;
-
-  console.log(`[AgentPod Sidecar] Starting AgentPod Daemon on port ${DAEMON_PORT}...`);
-  lastSpawnAt = Date.now();
-
+  if (daemonStarting) return;
+  daemonStarting = true;
   try {
+    if (isManual) {
+      consecutiveFastExits = 0;
+      if (daemonProcess && !daemonProcess.killed) {
+        try { daemonProcess.kill(); } catch {}
+        daemonProcess = null;
+        await new Promise((r) => setTimeout(r, 500));
+      } else if (await isDaemonAlive()) {
+        // An external daemon is already listening on DAEMON_PORT; avoid port collision crash
+        console.log(`[AgentPod Sidecar] External Daemon already running at ${DAEMON_URL}; skipping duplicate spawn.`);
+        return;
+      }
+    } else if (await isDaemonAlive()) {
+      console.log(`[AgentPod Sidecar] Reuse already-running AgentPod Daemon at ${DAEMON_URL}`);
+      return;
+    }
+
+    if (daemonProcess && !daemonProcess.killed) return;
+
+    console.log(`[AgentPod Sidecar] Starting AgentPod Daemon on port ${DAEMON_PORT}...`);
+    lastSpawnAt = Date.now();
+
     const proc = spawn(
       PYTHON_EXE,
       ['-X', 'utf8', '-m', 'agentpod.server', '--port', String(DAEMON_PORT)],
@@ -80,6 +106,8 @@ async function startDaemon(isManual = false) {
     proc.on('error', (err) => console.error('[AgentPod Sidecar] Spawn error:', err));
   } catch (err) {
     console.error('[AgentPod Sidecar] Failed to spawn daemon:', err);
+  } finally {
+    daemonStarting = false;
   }
 }
 
@@ -96,10 +124,13 @@ startDaemon(false);
 // Static UI pages & assets
 app.page('/', () => readFileSync(join(HERE, 'index.html'), 'utf8'));
 for (const jsFile of ['app.js', 'annotator.js']) {
-  app.page(`/${jsFile}`, () => readFileSync(join(HERE, jsFile), 'utf8'));
+  app.api(`/${jsFile}`, () =>
+    new Response(readFileSync(join(HERE, jsFile), 'utf8'), { contentType: 'application/javascript; charset=utf-8' }),
+    'GET'
+  );
 }
 app.api('/styles.css', () =>
-  new Response(readFileSync(join(HERE, 'styles.css'), 'utf8'), { contentType: 'text/css' }),
+  new Response(readFileSync(join(HERE, 'styles.css'), 'utf8'), { contentType: 'text/css; charset=utf-8' }),
   'GET'
 );
 
@@ -110,24 +141,69 @@ app.api('/api/status', async () => ({
   port: DAEMON_PORT,
 }));
 
+app.api('/api/ws-config', async () => {
+  let wsPort = DAEMON_PORT + 1;
+  let dxgi = false;
+  try {
+    const res = await fetch(`${DAEMON_URL}/health`, { signal: AbortSignal.timeout(1500) });
+    if (res.ok) {
+      const h = await res.json();
+      if (h?.ws_port) wsPort = Number(h.ws_port);
+      dxgi = Boolean(h?.dxgi);
+    }
+  } catch {}
+  return {
+    ok: true,
+    ws_port: wsPort,
+    dxgi,
+    token: readDaemonToken(),
+  };
+});
+
 app.api('/api/restart-daemon', async () => {
   await startDaemon(true);
   return { ok: true, message: 'AgentPod Daemon restarted' };
 });
 
-// Unified proxy to local AgentPod HTTP Daemon (keeps browser CSP completely clean)
+function validateDaemonTarget(rawPath) {
+  if (typeof rawPath !== 'string') return null;
+  const p = rawPath.trim();
+  if (!p.startsWith('/') || p.startsWith('//') || p.includes('\\') || p.includes('@')) return null;
+  try {
+    const u = new URL(p, DAEMON_URL);
+    if (u.origin !== DAEMON_URL) return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+// Unified authenticated proxy to local AgentPod HTTP Daemon (SSRF-safe, same-origin locked)
 app.api('/api/daemon', async (data) => {
-  const method = (data?.method || 'GET').toUpperCase();
-  const path = data?.path || '/health';
+  const method = String(data?.method || 'GET').toUpperCase();
+  if (!ALLOWED_METHODS.has(method)) {
+    return { ok: false, error: `Unsupported HTTP method: ${method}` };
+  }
+  const targetUrl = validateDaemonTarget(data?.path || '/health');
+  if (!targetUrl) {
+    return { ok: false, error: 'Invalid daemon path' };
+  }
   const body = data?.body;
   try {
-    const opts = { method, signal: AbortSignal.timeout(30000) };
+    const headers = {};
+    const token = readDaemonToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    const opts = { method, headers, signal: AbortSignal.timeout(30000) };
     if (body !== undefined && method !== 'GET' && method !== 'HEAD') {
-      opts.headers = { 'Content-Type': 'application/json' };
+      headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    const res = await fetch(`${DAEMON_URL}${path}`, opts);
+    const res = await fetch(targetUrl, opts);
     const text = await res.text();
+    if (text.length > 16 * 1024 * 1024) {
+      return { ok: false, error: 'Daemon response exceeded size limit' };
+    }
     try {
       return JSON.parse(text);
     } catch {
@@ -139,16 +215,22 @@ app.api('/api/daemon', async (data) => {
 });
 
 function resolveWorkspaceRoot(data) {
-  if (data?.root && existsSync(data.root)) return data.root;
-  if (data?.workspaceUri) {
+  // Never trust arbitrary client-supplied `data.root`; only validate local `file:///` workspaceUri
+  if (typeof data?.workspaceUri === 'string' && data.workspaceUri.startsWith('file://')) {
     try {
       const u = new URL(data.workspaceUri);
-      let p = decodeURIComponent(u.pathname);
-      if (process.platform === 'win32' && p.startsWith('/')) p = p.slice(1);
-      if (existsSync(p)) return p;
+      // Reject remote UNC hosts (file://attacker/share) to prevent SMB NTLM hash leaks
+      if (u.protocol === 'file:' && (!u.hostname || u.hostname === 'localhost')) {
+        let p = decodeURIComponent(u.pathname);
+        if (process.platform === 'win32' && p.startsWith('/')) p = p.slice(1);
+        if (!p.startsWith('\\\\') && !p.startsWith('//')) {
+          const resolved = resolve(p);
+          if (existsSync(resolved)) return resolved;
+        }
+      }
     } catch {}
   }
-  if (existsSync(AGENTPOD_REPO)) return AGENTPOD_REPO;
+  if (existsSync(AGENTPOD_REPO)) return resolve(AGENTPOD_REPO);
   const cwd = resolve(process.cwd());
   const pluginDir = resolve(HERE, '..', '..');
   if (!cwd.toLowerCase().startsWith(pluginDir.toLowerCase())) return cwd;
@@ -157,14 +239,27 @@ function resolveWorkspaceRoot(data) {
 
 function saveAnnotatedPng(data) {
   const root = resolveWorkspaceRoot(data);
-  if (!data?.base64) throw new Error('No image data provided');
-  const rawData = data.base64.replace(/^data:image\/\w+;base64,/, '');
+  if (typeof data?.base64 !== 'string' || !data.base64) {
+    throw new Error('No image data provided');
+  }
+  if (data.base64.length > MAX_BASE64_LEN) {
+    throw new Error('Annotated image payload too large');
+  }
+  const rawData = data.base64.replace(/^data:image\/png;base64,/, '');
   const buffer = Buffer.from(rawData, 'base64');
-  const outDir = join(root, '.gemini', 'annotated');
+  if (buffer.length < 8 || !buffer.subarray(0, 8).equals(PNG_MAGIC)) {
+    throw new Error('Invalid PNG payload');
+  }
+
+  const outDir = resolve(join(root, '.gemini', 'annotated'));
   if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true });
-  const tag = (data.podId || data.title || 'agentpod').replace(/[^a-zA-Z0-9_\-\.]/g, '_');
+  const rawTag = String(data.podId || data.title || 'agentpod');
+  const tag = rawTag.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'agentpod';
   const fileName = `annotated_${tag}_${Date.now()}.png`;
-  const fullPath = join(outDir, fileName);
+  const fullPath = resolve(join(outDir, fileName));
+  if (!fullPath.startsWith(outDir + sep)) {
+    throw new Error('Path traversal blocked');
+  }
   writeFileSync(fullPath, buffer);
   return { fullPath, fileName };
 }
@@ -184,11 +279,11 @@ app.api('/api/copy-image-to-clipboard', async (data) => {
     const psScript =
       'Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; ' +
       '$img = [System.Drawing.Image]::FromFile($env:AGENTPOD_IMG_PATH); ' +
-      'try { [System.Windows.Forms.Clipboard]::SetImage($img) } finally { $img.Dispose() }';
+      'try { [System.Windows.Forms.Clipboard]::SetDataObject($img, $true, 5, 100) } finally { $img.Dispose() }';
     await execFileAsync(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
-      { env: { ...process.env, AGENTPOD_IMG_PATH: fullPath }, windowsHide: true }
+      { env: { ...process.env, AGENTPOD_IMG_PATH: fullPath }, windowsHide: true, timeout: 10000 }
     );
     return { ok: true, success: true, fullPath, name: fileName };
   } catch (err) {

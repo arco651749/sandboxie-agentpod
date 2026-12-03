@@ -142,19 +142,22 @@ CDS_NORESET = 0x10000000
 DM_POSITION = 0x00000020
 
 
+_usbmmidd_lock = threading.Lock()
+
+
 def arrange_virtual_monitors_diagonal(overlap_px: int = 80) -> list[dict]:
     """
-    Place virtual monitors diagonally above-right of the primary display
-    (x = primary.w, y = -first_h + overlap_px) so windows dragged/maximized on the
-    primary display never spill over into AgentPod virtual monitors.
+    Place virtual monitors diagonally above-right of all physical displays
+    (x = max physical right edge, y = -first_h + overlap_px) so windows on any
+    physical monitor never spill over into AgentPod virtual monitors.
     """
     displays = list_active_displays()
-    primary = next((d for d in displays if d["primary"]), None)
+    physicals = [d for d in displays if not d["is_virtual"]]
     virtuals = [d for d in displays if d["is_virtual"] and not d["primary"]]
-    if not primary or not virtuals:
+    if not physicals or not virtuals:
         return displays
 
-    cur_x = primary["x"] + primary["w"]
+    cur_x = max(d["x"] + d["w"] for d in physicals)
     base_y = -virtuals[0]["h"] + overlap_px
     changed = False
 
@@ -272,60 +275,97 @@ def send_plug_ioctl(plug_in: bool):
 
 
 def ensure_virtual_monitors(target_count: int) -> list[dict]:
-    """Ensure at least target_count (0..4) virtual monitors are mounted via usbmmidd_v2."""
+    """Ensure at least target_count (0..4) virtual monitors are mounted via usbmmidd_v2 without overshoot."""
     target_count = max(0, min(4, target_count))
-    for _ in range(8):
-        cur = [d for d in list_active_displays() if d["is_virtual"] and not d["primary"]]
-        if len(cur) == target_count:
-            break
-        send_plug_ioctl(len(cur) < target_count)
-        time.sleep(0.8)
-    return [d for d in list_active_displays() if d["is_virtual"] and not d["primary"]]
+    with _usbmmidd_lock:
+        for _ in range(8):
+            cur = [d for d in list_active_displays() if d["is_virtual"] and not d["primary"]]
+            cur_n = len(cur)
+            if cur_n == target_count:
+                break
+            send_plug_ioctl(cur_n < target_count)
+            # Poll up to 3.0s for Windows WDDM to finish mounting/unmounting before issuing another IOCTL
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                time.sleep(0.2)
+                now_n = len([d for d in list_active_displays() if d["is_virtual"] and not d["primary"]])
+                if now_n != cur_n:
+                    break
+        return [d for d in list_active_displays() if d["is_virtual"] and not d["primary"]]
 
 
 class DisplayPool:
     """
     Manages non-overlapping Virtual Monitor & Logical Tile slots.
-    Automatically slices large virtual displays (e.g. 3840x2160 -> 2x2 = 4 tiles of 1920x1080)
-    or keeps 1920x1080 monitors as 1 full tile (or 2x1 if min_tile_w <= 960).
+    Updates existing TileSlot instances in-place by stable (monitor_name, row, col) key so
+    running Pods never hold stale coordinates if a virtual display moves or resizes.
     """
 
-    def __init__(self, min_tile_w: int = 1280, min_tile_h: int = 720, auto_mount: int = 0):
+    def __init__(self, min_tile_w: int = 1280, min_tile_h: int = 720, auto_mount: int = 0, on_slot_moved=None):
         self._lock = threading.RLock()
         self.min_tile_w = min_tile_w
         self.min_tile_h = min_tile_h
+        self.on_slot_moved = on_slot_moved
         self.slots: list[TileSlot] = []
+        self._slot_by_key: dict[tuple[str, int, int], TileSlot] = {}
         if auto_mount > 0:
             ensure_virtual_monitors(auto_mount)
         self.refresh()
 
     def refresh(self) -> list[TileSlot]:
         with self._lock:
-            existing_assignments = {s.slot_id: s.assigned_pod for s in self.slots}
             virtuals = [d for d in list_active_displays() if d["is_virtual"] and not d["primary"]]
             new_slots: list[TileSlot] = []
+            new_by_key: dict[tuple[str, int, int], TileSlot] = {}
+            moved_notifications: list[tuple[str, TileSlot]] = []
+
             for m_idx, mon in enumerate(virtuals, start=1):
-                cols = max(1, mon["w"] // self.min_tile_w)
-                rows = max(1, mon["h"] // self.min_tile_h)
-                # Cap slicing to sensible 2x2 grid per monitor
-                cols = min(cols, 2)
-                rows = min(rows, 2)
+                cols = max(1, min(2, mon["w"] // self.min_tile_w))
+                rows = max(1, min(2, mon["h"] // self.min_tile_h))
                 tw = mon["w"] // cols
                 th = mon["h"] // rows
+                mon_key = mon["name"].upper()
                 for r in range(rows):
                     for c in range(cols):
                         slot_id = f"M{m_idx}_T{r}{c}"
-                        new_slots.append(TileSlot(
-                            slot_id=slot_id,
-                            monitor_name=mon["name"],
-                            x=mon["x"] + c * tw,
-                            y=mon["y"] + r * th,
-                            w=tw,
-                            h=th,
-                            assigned_pod=existing_assignments.get(slot_id),
-                        ))
+                        nx = mon["x"] + c * tw
+                        ny = mon["y"] + r * th
+                        key = (mon_key, r, c)
+                        existing = self._slot_by_key.get(key)
+                        if existing is not None:
+                            changed = (existing.x != nx or existing.y != ny or existing.w != tw or existing.h != th)
+                            existing.slot_id = slot_id
+                            existing.monitor_name = mon["name"]
+                            existing.x = nx
+                            existing.y = ny
+                            existing.w = tw
+                            existing.h = th
+                            slot_obj = existing
+                            if changed and existing.assigned_pod:
+                                moved_notifications.append((existing.assigned_pod, existing))
+                        else:
+                            slot_obj = TileSlot(
+                                slot_id=slot_id,
+                                monitor_name=mon["name"],
+                                x=nx,
+                                y=ny,
+                                w=tw,
+                                h=th,
+                                assigned_pod=None,
+                            )
+                        new_slots.append(slot_obj)
+                        new_by_key[key] = slot_obj
             self.slots = new_slots
-            return list(self.slots)
+            self._slot_by_key = new_by_key
+            snap = list(self.slots)
+
+        if self.on_slot_moved:
+            for pod_id, slot_obj in moved_notifications:
+                try:
+                    self.on_slot_moved(pod_id, slot_obj)
+                except Exception:
+                    pass
+        return snap
 
     def allocate(self, pod_id: str, preferred_slot: str | None = None) -> TileSlot:
         with self._lock:

@@ -5,8 +5,10 @@ AI Agents can independently create Pods, launch apps/Chrome, inspect UIA/screens
 and send virtual mouse/keyboard commands without interfering with each other or the human user.
 """
 import sys
-sys.stdout.reconfigure(encoding="utf-8")
-sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
 
 import json
 import os
@@ -14,7 +16,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .auth import extract_port_from_url, load_token
+
 DAEMON_URL = os.environ.get("AGENTPOD_URL", "http://127.0.0.1:48380").rstrip("/")
+DAEMON_PORT = extract_port_from_url(DAEMON_URL, 48380)
 
 TOOLS = [
     {
@@ -62,13 +67,30 @@ TOOLS = [
     },
     {
         "name": "pod_launch_chrome",
-        "description": "Launch an isolated Google Chrome instance inside an AgentPod with UIA enabled and sized to its Virtual Monitor tile.",
+        "description": "Launch an isolated Google Chrome instance inside an AgentPod with UIA enabled and sized to its Virtual Monitor tile. Optionally import the host Chrome profile (bookmarks, preferences, extensions, etc.).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "pod_id": {"type": "string"},
                 "url": {"type": "string", "default": "about:blank"},
                 "profile": {"type": "string", "default": "default"},
+                "import_host_profile": {"type": "boolean", "default": False, "description": "Copy host Chrome profile (bookmarks, settings, extensions) into this Pod's sandbox before launch"},
+                "host_profile": {"type": "string", "default": "Default", "description": "Host Chrome profile folder name (e.g. 'Default', 'Profile 1')"},
+            },
+            "required": ["pod_id"],
+        },
+    },
+    {
+        "name": "pod_launch_firefox",
+        "description": "Launch an isolated Mozilla Firefox instance inside an AgentPod. Optionally import the host Firefox profile (cookies, bookmarks, logins, extensions, settings).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pod_id": {"type": "string"},
+                "url": {"type": "string", "default": "about:blank"},
+                "profile": {"type": "string", "default": "default"},
+                "import_host_profile": {"type": "boolean", "default": False, "description": "Copy host Firefox profile (cookies, bookmarks, logins, extensions) into this Pod's sandbox before launch"},
+                "host_profile": {"type": "string", "default": "", "description": "Optional host Firefox profile folder name (empty = auto-detect default-release)"},
             },
             "required": ["pod_id"],
         },
@@ -191,7 +213,9 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "pod_id": {"type": "string"},
-                "max_width": {"type": "integer", "default": 1280},
+                "max_width": {"type": "integer", "default": 1920},
+                "format": {"type": "string", "enum": ["JPEG", "PNG"], "default": "JPEG"},
+                "quality": {"type": "integer", "default": 92},
                 "hwnd": {"type": "string"},
             },
             "required": ["pod_id"],
@@ -270,24 +294,38 @@ TOOLS = [
 def _http(method: str, path: str, body: dict | None = None):
     url = DAEMON_URL + path
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
+    for attempt in range(2):
+        headers = {}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        tok = load_token(DAEMON_PORT)
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            payload = json.loads(raw)
-            if isinstance(payload, dict):
-                return payload
-        except Exception:
-            pass
-        raise RuntimeError(f"HTTP {e.code}: {raw}") from e
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0:
+                continue
+            raw = e.read().decode("utf-8", errors="replace")
+            try:
+                payload = json.loads(raw)
+                if isinstance(payload, dict):
+                    code = payload.get("code")
+                    err_msg = payload.get("error") or raw
+                    prefix = f"[{code}] " if code else f"HTTP {e.code}: "
+                    raise RuntimeError(f"{prefix}{err_msg}") from e
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
+            raise RuntimeError(f"HTTP {e.code}: {raw}") from e
+    raise RuntimeError("Daemon request failed after auth retry")
 
 
 def dispatch_tool(name: str, args: dict) -> list[dict]:
-    pid = urllib.parse.quote(args.get("pod_id", ""))
+    pid = urllib.parse.quote(args.get("pod_id", ""), safe="")
     if name == "pod_create":
         res = _http("POST", "/pods", args)
     elif name == "pod_list":
@@ -299,6 +337,8 @@ def dispatch_tool(name: str, args: dict) -> list[dict]:
         res = _http("POST", f"/pods/{pid}/launch", args)
     elif name == "pod_launch_chrome":
         res = _http("POST", f"/pods/{pid}/launch-chrome", args)
+    elif name == "pod_launch_firefox":
+        res = _http("POST", f"/pods/{pid}/launch-firefox", args)
     elif name == "pod_windows":
         res = _http("GET", f"/pods/{pid}/windows")
     elif name == "pod_focus":
@@ -321,7 +361,12 @@ def dispatch_tool(name: str, args: dict) -> list[dict]:
         res = _http("POST", f"/pods/{pid}/clipboard", args)
     elif name == "pod_screenshot":
         qs = urllib.parse.urlencode({
-            k: v for k, v in [("max_width", args.get("max_width", 1280)), ("hwnd", args.get("hwnd")), ("format", "JPEG")] if v
+            k: v for k, v in [
+                ("max_width", args.get("max_width", 1920)),
+                ("hwnd", args.get("hwnd")),
+                ("format", args.get("format", "JPEG")),
+                ("quality", args.get("quality", 92)),
+            ] if v is not None and v != ""
         })
         res = _http("GET", f"/pods/{pid}/screenshot?{qs}")
         return [

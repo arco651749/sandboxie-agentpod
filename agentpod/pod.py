@@ -7,9 +7,12 @@ import base64
 import ctypes
 from ctypes import wintypes
 import io
+import msvcrt
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from PIL import Image
@@ -71,6 +74,119 @@ START_EXE = r"C:\Program Files\Sandboxie-Plus\Start.exe"
 DEFAULT_CHROME_EXE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 DEFAULT_WORK_ROOT = os.environ.get("AGENTPOD_WORK_ROOT", r"D:\AgentPod_Work")
 
+_SAFE_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_HOST_PROFILE_RE = re.compile(r"^[A-Za-z0-9 ._()-]{1,128}$")
+_SAFE_URL_SCHEME_RE = re.compile(r"^(?:https?://|about:|chrome://|file://)", re.IGNORECASE)
+_DANGEROUS_BROWSER_FLAGS = (
+    "--user-data-dir",
+    "--no-sandbox",
+    "--gpu-launcher",
+    "--utility-cmd-prefix",
+    "--renderer-cmd-prefix",
+    "--load-extension",
+    "--disable-extensions-except",
+    "--remote-debugging-port",
+    "--remote-debugging-pipe",
+)
+
+FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_kernel32 = ctypes.windll.kernel32
+_kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+_kernel32.GetFileAttributesW.restype = wintypes.DWORD
+_kernel32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+_kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+
+
+def _is_reparse_point(path: str) -> bool:
+    attrs = _kernel32.GetFileAttributesW(path)
+    if attrs == 0xFFFFFFFF:
+        return False
+    return bool(attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _has_reparse_ancestor(path: str, stop_at: str | None = None) -> bool:
+    cur = os.path.abspath(path)
+    stop_norm = os.path.abspath(stop_at).lower() if stop_at else None
+    while True:
+        if os.path.exists(cur) and _is_reparse_point(cur):
+            return True
+        if stop_norm and cur.lower() == stop_norm:
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
+def _final_path_from_handle(fd: int) -> str:
+    handle = msvcrt.get_osfhandle(fd)
+    buf = ctypes.create_unicode_buffer(1024)
+    n = _kernel32.GetFinalPathNameByHandleW(handle, buf, len(buf), 0)
+    if n == 0:
+        raise OSError("GetFinalPathNameByHandleW failed")
+    if n >= len(buf):
+        buf = ctypes.create_unicode_buffer(n + 1)
+        n = _kernel32.GetFinalPathNameByHandleW(handle, buf, len(buf), 0)
+        if n == 0:
+            raise OSError("GetFinalPathNameByHandleW failed")
+    p = buf.value
+    if p.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + p[8:]
+    if p.startswith("\\\\?\\"):
+        return p[4:]
+    return p
+
+
+def _path_is_within(path: str, root: str) -> bool:
+    p_norm = os.path.normcase(os.path.abspath(path))
+    r_norm = os.path.normcase(os.path.abspath(root))
+    return p_norm == r_norm or p_norm.startswith(r_norm.rstrip("\\/") + os.sep)
+
+
+def _allowed_export_roots(work_dir: str) -> list[str]:
+    roots = [
+        os.path.realpath(DEFAULT_WORK_ROOT),
+        os.path.realpath(work_dir),
+        os.path.realpath(tempfile.gettempdir()),
+    ]
+    extra = os.environ.get("AGENTPOD_EXPORT_ROOT", "")
+    for item in re.split(r"[;,]", extra):
+        item = item.strip()
+        if item:
+            roots.append(os.path.realpath(item))
+    return roots
+
+
+def _validate_profile_name(profile_name: str) -> str:
+    if not isinstance(profile_name, str) or not _SAFE_PROFILE_NAME_RE.match(profile_name):
+        raise ValueError(f"Invalid profile_name {profile_name!r}; allowed: [A-Za-z0-9_-] (1..64)")
+    return profile_name
+
+
+def _validate_browser_url(url: str) -> str:
+    u = (url or "about:blank").strip()
+    if not u:
+        return "about:blank"
+    if u.startswith("-") or "\x00" in u or "\r" in u or "\n" in u:
+        raise ValueError(f"Refusing unsafe browser URL: {u!r}")
+    if not _SAFE_URL_SCHEME_RE.match(u):
+        raise ValueError(f"Unsupported URL scheme (allowed http/https/about/chrome/file): {u!r}")
+    return u
+
+
+def _validate_extra_browser_args(extra_args: list[str] | None) -> list[str]:
+    if not extra_args:
+        return []
+    clean: list[str] = []
+    for a in extra_args:
+        s = str(a)
+        low = s.strip().lower()
+        if any(low == f or low.startswith(f + "=") for f in _DANGEROUS_BROWSER_FLAGS):
+            raise ValueError(f"Disallowed browser flag: {s!r}")
+        clean.append(s)
+    return clean
+
 SRCCOPY = 0x00CC0020
 CAPTUREBLT = 0x40000000
 DIB_RGB_COLORS = 0
@@ -122,6 +238,7 @@ class AgentPod:
         os.makedirs(self.work_dir, exist_ok=True)
         user = os.environ.get("USERNAME", "")
         self.sandbox_root = rf"C:\Sandbox\{user}\{box_name}" if user else ""
+        self._closed: bool = False
         self.shm_plane = PodSharedMemory(box_name, mon_rect=slot.rect(), hide_taskbar=False)
 
     def _check_actor(self, source: str = "agent"):
@@ -143,7 +260,8 @@ class AgentPod:
 
     @property
     def shm(self):
-        assert self.shm_plane.shm is not None
+        if self._closed or self.shm_plane.shm is None:
+            raise RuntimeError(f"Pod {self.pod_id} is closed")
         return self.shm_plane.shm
 
     def info(self) -> dict:
@@ -171,10 +289,17 @@ class AgentPod:
     # -----------------------------------------------------------------------
 
     def launch(self, exe: str, args: list[str] | None = None, wait_window_sec: float = 0.0) -> dict:
+        if not isinstance(exe, str) or not exe.strip():
+            raise ValueError("exe must be a non-empty string")
+        exe_clean = exe.strip()
+        if exe_clean.startswith(("/", "-")) or any(c in exe_clean for c in ("\x00", "\r", "\n")):
+            raise ValueError(f"Refusing unsafe exe argument (Start.exe option injection blocked): {exe_clean!r}")
         with self._lock:
+            if self._closed:
+                raise RuntimeError(f"Pod {self.pod_id} is closed")
             attach_input_desktop()
             before = {w["hwnd_int"] for w in self.list_windows()}
-            cmd = [START_EXE, f"/box:{self.box_name}", exe] + (args or [])
+            cmd = [START_EXE, f"/box:{self.box_name}", exe_clean] + [str(a) for a in (args or [])]
             proc = subprocess.Popen(cmd)
             new_win = None
             if wait_window_sec > 0:
@@ -196,16 +321,109 @@ class AgentPod:
                 "new_window": new_win,
             }
 
+    def _import_host_chrome_profile(
+        self,
+        sandbox_profile_dir: str,
+        host_profile: str = "Default",
+        force_reimport: bool = False,
+    ) -> dict:
+        """
+        Seed this Pod's sandbox Chrome profile from the host Chrome User Data
+        (Local State + specified profile), skipping heavy caches and lock files.
+        By default, preserves an already-initialized sandbox profile so in-sandbox
+        logins / verifications are NOT overwritten on subsequent launches.
+        """
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        host_ud = os.path.join(local_app, "Google", "Chrome", "User Data") if local_app else ""
+        if not isinstance(host_profile, str) or not _SAFE_HOST_PROFILE_RE.match(host_profile) or ".." in host_profile:
+            raise ValueError(f"Invalid Chrome host_profile name: {host_profile!r}")
+        host_prof_dir = os.path.realpath(os.path.join(host_ud, host_profile))
+        if not host_ud or not _path_is_within(host_prof_dir, os.path.realpath(host_ud)) or not os.path.isdir(host_prof_dir):
+            return {"imported": False, "reason": f"Host Chrome profile not found: {host_prof_dir}"}
+        if not self.sandbox_root:
+            return {"imported": False, "reason": "Sandbox root unknown"}
+
+        # Map virtual sandbox path (e.g. C:\agentpod_chrome_...) -> C:\Sandbox\<user>\<box>\drive\C\agentpod_chrome_...
+        drive_letter = sandbox_profile_dir[0].upper()
+        sub = sandbox_profile_dir[3:].lstrip("\\/")
+        dst_ud = os.path.abspath(os.path.join(self.sandbox_root, "drive", drive_letter, sub))
+        if not _path_is_within(dst_ud, self.sandbox_root):
+            raise PermissionError(f"Refusing profile mirror outside sandbox: {dst_ud}")
+        dst_prof = os.path.join(dst_ud, "Default")
+        if not force_reimport and os.path.isfile(os.path.join(dst_prof, "Preferences")):
+            return {
+                "imported": False,
+                "preserved_existing": True,
+                "sandbox_mirror": dst_ud,
+                "reason": "Existing sandbox Chrome profile preserved (keeps verified login session)",
+            }
+        if force_reimport and os.path.isdir(dst_prof):
+            shutil.rmtree(dst_prof, ignore_errors=True)
+        os.makedirs(dst_prof, exist_ok=True)
+
+        # Copy Local State (needed for extension & DPAPI key metadata)
+        ls_src = os.path.join(host_ud, "Local State")
+        if os.path.isfile(ls_src):
+            try:
+                shutil.copy2(ls_src, os.path.join(dst_ud, "Local State"))
+            except OSError:
+                pass
+
+        skip_dirs = {
+            "cache", "code cache", "gpucache", "dawngraphitecache", "dawnwebgpucache",
+            "grshadercache", "shadercache", "service worker", "blob_storage",
+            "optimization_guide_model_store", "site characteristics database",
+            "crashpad", "indexeddb", "storage", "file system",
+        }
+        skip_files = {"lock", "lockfile", "singletonlock", "singletoncookie", "singletonsocket", "parent.lock"}
+        copied = 0
+        skipped_locked = 0
+
+        for root, dirs, files in os.walk(host_prof_dir):
+            dirs[:] = [d for d in dirs if d.lower() not in skip_dirs]
+            rel = os.path.relpath(root, host_prof_dir)
+            out_dir = dst_prof if rel == "." else os.path.join(dst_prof, rel)
+            os.makedirs(out_dir, exist_ok=True)
+            for fn in files:
+                if fn.lower() in skip_files:
+                    continue
+                src_f = os.path.join(root, fn)
+                dst_f = os.path.join(out_dir, fn)
+                try:
+                    shutil.copy2(src_f, dst_f)
+                    copied += 1
+                except OSError:
+                    skipped_locked += 1
+
+        return {
+            "imported": True,
+            "host_profile": host_prof_dir,
+            "sandbox_mirror": dst_ud,
+            "copied_files": copied,
+            "skipped_locked": skipped_locked,
+        }
+
     def launch_chrome(
         self,
         url: str = "about:blank",
         chrome_exe: str = DEFAULT_CHROME_EXE,
         profile_name: str = "default",
+        import_host_profile: bool = False,
+        host_profile: str = "Default",
+        force_reimport: bool = False,
         extra_args: list[str] | None = None,
         wait_window_sec: float = 12.0,
     ) -> dict:
+        profile_name = _validate_profile_name(profile_name)
+        safe_url = _validate_browser_url(url)
+        safe_extra = _validate_extra_browser_args(extra_args)
         x, y, w, h = self.slot.rect()
         profile_dir = rf"C:\agentpod_chrome_{self.box_name}_{profile_name}"
+        import_info = None
+        if import_host_profile:
+            import_info = self._import_host_chrome_profile(
+                profile_dir, host_profile=host_profile, force_reimport=force_reimport
+            )
         args = [
             f"--user-data-dir={profile_dir}",
             "--no-first-run",
@@ -218,11 +436,13 @@ class AgentPod:
             f"--window-position={x},{y}",
             f"--window-size={w},{h}",
             "--new-window",
-            url,
         ]
-        if extra_args:
-            args.extend(extra_args)
+        if safe_extra:
+            args.extend(safe_extra)
+        args.extend(["--", safe_url])
         res = self.launch(chrome_exe, args=args, wait_window_sec=wait_window_sec)
+        if import_info is not None:
+            res["profile_import"] = import_info
         if res.get("new_window"):
             # Ensure Chrome sits cleanly at full Tile bounds without stealing host focus
             hwnd = res["new_window"]["hwnd_int"]
@@ -260,21 +480,134 @@ class AgentPod:
             self.focus_window(hwnd)
         return res
 
+    def _resolve_host_firefox_profile(self, host_profile: str = "") -> str:
+        """Resolve the active default (or named) Firefox profile folder from profiles.ini."""
+        appdata = os.environ.get("APPDATA", "")
+        ff_root = os.path.join(appdata, "Mozilla", "Firefox") if appdata else ""
+        if not ff_root or not os.path.isdir(ff_root):
+            return ""
+        if host_profile:
+            if not isinstance(host_profile, str) or not _SAFE_HOST_PROFILE_RE.match(host_profile) or ".." in host_profile:
+                raise ValueError(f"Invalid Firefox host_profile name: {host_profile!r}")
+            profiles_root = os.path.realpath(os.path.join(ff_root, "Profiles"))
+            cand = os.path.realpath(os.path.join(profiles_root, host_profile))
+            if _path_is_within(cand, profiles_root) and os.path.isdir(cand):
+                return cand
+            return ""
+        ini_path = os.path.join(ff_root, "profiles.ini")
+        if os.path.isfile(ini_path):
+            import configparser
+            cp = configparser.ConfigParser()
+            cp.read(ini_path, encoding="utf-8")
+            # Prefer [Install*] Default=..., then [Profile*] Default=1
+            for sec in cp.sections():
+                if sec.startswith("Install") and cp.has_option(sec, "Default"):
+                    rel = cp.get(sec, "Default").replace("/", os.sep)
+                    cand = os.path.join(ff_root, rel)
+                    if os.path.isdir(cand):
+                        return cand
+            for sec in cp.sections():
+                if sec.startswith("Profile") and cp.get(sec, "Default", fallback="") == "1":
+                    rel = cp.get(sec, "Path", fallback="").replace("/", os.sep)
+                    is_rel = cp.get(sec, "IsRelative", fallback="1") == "1"
+                    cand = os.path.join(ff_root, rel) if is_rel else rel
+                    if os.path.isdir(cand):
+                        return cand
+        return ""
+
+    def _import_host_firefox_profile(
+        self,
+        sandbox_profile_dir: str,
+        host_profile: str = "",
+        force_reimport: bool = False,
+    ) -> dict:
+        """
+        Seed this Pod's sandbox Firefox profile from the host Firefox profile,
+        skipping multi-GB caches/storage/locks and preserving existing sandbox state.
+        """
+        host_prof_dir = self._resolve_host_firefox_profile(host_profile)
+        if not host_prof_dir:
+            return {"imported": False, "reason": "Host Firefox profile not found"}
+        if not self.sandbox_root:
+            return {"imported": False, "reason": "Sandbox root unknown"}
+
+        drive_letter = sandbox_profile_dir[0].upper()
+        sub = sandbox_profile_dir[3:].lstrip("\\/")
+        dst_prof = os.path.abspath(os.path.join(self.sandbox_root, "drive", drive_letter, sub))
+        if not _path_is_within(dst_prof, self.sandbox_root):
+            raise PermissionError(f"Refusing Firefox profile mirror outside sandbox: {dst_prof}")
+        if not force_reimport and os.path.isfile(os.path.join(dst_prof, "prefs.js")):
+            return {
+                "imported": False,
+                "preserved_existing": True,
+                "sandbox_mirror": dst_prof,
+                "reason": "Existing sandbox Firefox profile preserved",
+            }
+        if force_reimport and os.path.isdir(dst_prof):
+            shutil.rmtree(dst_prof, ignore_errors=True)
+        os.makedirs(dst_prof, exist_ok=True)
+
+        skip_dirs = {
+            "cache2", "startupcache", "shader-cache", "storage", "datareporting",
+            "crashes", "minidumps", "saved-telemetry-pings", "sessionstore-backups",
+            "thumbnails", "safebrowsing",
+        }
+        skip_files = {"parent.lock", "lock", ".parentlock", "sessionstore.jsonlz4", "compatibility.ini"}
+        copied = 0
+        skipped_locked = 0
+
+        for root, dirs, files in os.walk(host_prof_dir):
+            dirs[:] = [d for d in dirs if d.lower() not in skip_dirs]
+            rel = os.path.relpath(root, host_prof_dir)
+            out_dir = dst_prof if rel == "." else os.path.join(dst_prof, rel)
+            os.makedirs(out_dir, exist_ok=True)
+            for fn in files:
+                if fn.lower() in skip_files:
+                    continue
+                src_f = os.path.join(root, fn)
+                dst_f = os.path.join(out_dir, fn)
+                try:
+                    shutil.copy2(src_f, dst_f)
+                    copied += 1
+                except OSError:
+                    skipped_locked += 1
+
+        return {
+            "imported": True,
+            "host_profile": host_prof_dir,
+            "sandbox_mirror": dst_prof,
+            "copied_files": copied,
+            "skipped_locked": skipped_locked,
+        }
+
     def launch_firefox(
         self,
         url: str = "about:blank",
         firefox_exe: str = r"C:\Program Files\Mozilla Firefox\firefox.exe",
         profile_name: str = "default",
+        import_host_profile: bool = False,
+        host_profile: str = "",
+        force_reimport: bool = False,
         wait_window_sec: float = 12.0,
     ) -> dict:
         """Launch isolated Firefox with dedicated profile and -no-remote."""
+        profile_name = _validate_profile_name(profile_name)
+        safe_url = _validate_browser_url(url)
         x, y, w, h = self.slot.rect()
+        profile_dir = rf"C:\agentpod_ff_{self.box_name}_{profile_name}"
+        import_info = None
+        if import_host_profile:
+            import_info = self._import_host_firefox_profile(
+                profile_dir, host_profile=host_profile, force_reimport=force_reimport
+            )
         args = [
             "-no-remote",
-            "-profile", rf"C:\agentpod_ff_{self.box_name}_{profile_name}",
-            url,
+            "-profile", profile_dir,
+            "-url", safe_url,
         ]
         res = self.launch(firefox_exe, args=args, wait_window_sec=wait_window_sec)
+        if import_info is not None:
+            res["profile_import"] = import_info
         if res.get("new_window"):
             hwnd = res["new_window"]["hwnd_int"]
             user32.SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE)
@@ -391,15 +724,20 @@ class AgentPod:
         else:
             bx, by, bw, bh = self.slot.rect()
 
-        if 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0:
-            sx = int(round(bx + u * bw))
-            sy = int(round(by + v * bh))
+        if -0.25 <= u <= 1.25 and -0.25 <= v <= 1.25:
+            # Normalized [0..1] coordinates (clamped cleanly so border drags never flip into pixel mode!)
+            cu = min(1.0, max(0.0, u))
+            cv = min(1.0, max(0.0, v))
+            sx = int(round(bx + cu * (bw - 1)))
+            sy = int(round(by + cv * (bh - 1)))
         else:
-            # Treat values > 1.0 as pixel offsets relative to the Pod's Tile origin (or absolute if already inside Tile)
+            # Pixel coordinates (absolute if inside Tile bounds, otherwise relative to Tile origin)
             if bx <= u < bx + bw and by <= v < by + bh:
                 sx, sy = int(round(u)), int(round(v))
             else:
                 sx, sy = int(round(bx + u)), int(round(by + v))
+            sx = max(bx, min(bx + bw - 1, sx))
+            sy = max(by, min(by + bh - 1, sy))
         return sx, sy
 
     def _hit_test_pod_window(self, sx: int, sy: int, explicit_hwnd: int | None = None) -> tuple[int, int, int, int]:
@@ -628,23 +966,23 @@ class AgentPod:
             user32.PostMessageW(target, WM_MOUSEMOVE, 0, make_lparam(cx1, cy1))
             self.shm_plane.set_vk(vk, True)
             user32.PostMessageW(target, msg_down, mk, make_lparam(cx1, cy1))
-
-            steps = max(1, steps)
-            dt = max(0.005, duration / steps)
-            for i in range(1, steps + 1):
-                t = i / steps
-                sx = int(round(sx1 + (sx2 - sx1) * t))
-                sy = int(round(sy1 + (sy2 - sy1) * t))
-                self._update_cursor_shm(sx, sy)
-                pt = POINT(sx, sy)
-                user32.ScreenToClient(target, ctypes.byref(pt))
-                user32.PostMessageW(target, WM_MOUSEMOVE, mk, make_lparam(pt.x, pt.y))
-                time.sleep(dt)
-
-            pt_end = POINT(sx2, sy2)
-            user32.ScreenToClient(target, ctypes.byref(pt_end))
-            self.shm_plane.set_vk(vk, False)
-            user32.PostMessageW(target, msg_up, 0, make_lparam(pt_end.x, pt_end.y))
+            try:
+                steps = max(1, steps)
+                dt = max(0.005, duration / steps)
+                for i in range(1, steps + 1):
+                    t = i / steps
+                    sx = int(round(sx1 + (sx2 - sx1) * t))
+                    sy = int(round(sy1 + (sy2 - sy1) * t))
+                    self._update_cursor_shm(sx, sy)
+                    pt = POINT(sx, sy)
+                    user32.ScreenToClient(target, ctypes.byref(pt))
+                    user32.PostMessageW(target, WM_MOUSEMOVE, mk, make_lparam(pt.x, pt.y))
+                    time.sleep(dt)
+            finally:
+                pt_end = POINT(sx2, sy2)
+                user32.ScreenToClient(target, ctypes.byref(pt_end))
+                self.shm_plane.set_vk(vk, False)
+                user32.PostMessageW(target, msg_up, 0, make_lparam(pt_end.x, pt_end.y))
             return {"ok": True, "root": hex(root), "target": hex(target), "from": [sx1, sy1], "to": [sx2, sy2]}
 
     def wheel(
@@ -663,8 +1001,13 @@ class AgentPod:
             sx, sy = self._to_screen_coords(u, v, explicit, coord_space)
             self._update_cursor_shm(sx, sy)
             root, target, _cx, _cy = self._hit_test_pod_window(sx, sy, explicit)
-            # WM_MOUSEWHEEL uses screen coords in lParam and signed wheel delta in HIWORD(wParam)
-            wp = ((delta & 0xFFFF) << 16)
+            # WM_MOUSEWHEEL uses screen coords in lParam, wheel delta in HIWORD(wParam), and modifier flags in LOWORD
+            mod_flags = 0
+            if self.shm.key_state[VK_CONTROL] & 0x80:
+                mod_flags |= 0x0008  # MK_CONTROL
+            if self.shm.key_state[VK_SHIFT] & 0x80:
+                mod_flags |= 0x0004  # MK_SHIFT
+            wp = ((delta & 0xFFFF) << 16) | mod_flags
             lp = make_lparam(sx, sy)
             user32.PostMessageW(target, WM_MOUSEWHEEL, wp, lp)
             return {"ok": True, "target": hex(target), "screen": [sx, sy], "delta": delta}
@@ -691,15 +1034,20 @@ class AgentPod:
             self._check_actor(source)
             attach_input_desktop()
             target = self._target_for_keys(hwnd)
-            for ch in text:
+            normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+            for ch in normalized:
                 if ch == "\n":
                     user32.PostMessageW(target, WM_KEYDOWN, 0x0D, make_key_lparam(0x0D, False))
                     user32.PostMessageW(target, WM_KEYUP, 0x0D, make_key_lparam(0x0D, True))
                 else:
-                    user32.PostMessageW(target, WM_CHAR, ord(ch), 1)
+                    # Emit UTF-16 code units (properly handles non-BMP Emoji surrogate pairs!)
+                    raw_u16 = ch.encode("utf-16-le")
+                    for idx in range(0, len(raw_u16), 2):
+                        unit = int.from_bytes(raw_u16[idx:idx + 2], "little")
+                        user32.PostMessageW(target, WM_CHAR, unit, 1)
                 if interval > 0:
                     time.sleep(interval)
-            return {"ok": True, "target": hex(target), "chars": len(text)}
+            return {"ok": True, "target": hex(target), "chars": len(normalized)}
 
     def paste_text(self, text: str, hwnd: int | str | None = None, source: str = "agent") -> dict:
         """Instant Unicode/CJK/Emoji input using this Pod's isolated clipboard + Ctrl+V."""
@@ -725,48 +1073,54 @@ class AgentPod:
                 user32.SendNotifyMessageW(target, WM_NCACTIVATE, 1, 0)
                 user32.SendNotifyMessageW(target, WM_ACTIVATE, WA_ACTIVE, 0)
 
-            if ctrl:
-                self.shm_plane.set_vk(VK_CONTROL, True)
-                self.shm_plane.set_vk(VK_LCONTROL, True)
-                user32.PostMessageW(target, WM_KEYDOWN, VK_CONTROL, make_key_lparam(VK_CONTROL, False))
-            if shift:
-                self.shm_plane.set_vk(VK_SHIFT, True)
-                self.shm_plane.set_vk(VK_LSHIFT, True)
-                user32.PostMessageW(target, WM_KEYDOWN, VK_SHIFT, make_key_lparam(VK_SHIFT, False))
-            if alt:
-                self.shm_plane.set_vk(VK_MENU, True)
-                self.shm_plane.set_vk(VK_LMENU, True)
-                user32.PostMessageW(target, WM_SYSKEYDOWN, VK_MENU, make_key_lparam(VK_MENU, False, alt=True))
+            try:
+                if ctrl:
+                    self.shm_plane.set_vk(VK_CONTROL, True)
+                    self.shm_plane.set_vk(VK_LCONTROL, True)
+                    user32.PostMessageW(target, WM_KEYDOWN, VK_CONTROL, make_key_lparam(VK_CONTROL, False))
+                if shift:
+                    self.shm_plane.set_vk(VK_SHIFT, True)
+                    self.shm_plane.set_vk(VK_LSHIFT, True)
+                    user32.PostMessageW(target, WM_KEYDOWN, VK_SHIFT, make_key_lparam(VK_SHIFT, False))
+                if alt:
+                    self.shm_plane.set_vk(VK_MENU, True)
+                    self.shm_plane.set_vk(VK_LMENU, True)
+                    user32.PostMessageW(target, WM_SYSKEYDOWN, VK_MENU, make_key_lparam(VK_MENU, False, alt=True))
 
-            self.shm_plane.set_vk(vk, True)
-            down_msg = WM_SYSKEYDOWN if alt else WM_KEYDOWN
-            up_msg = WM_SYSKEYUP if alt else WM_KEYUP
-            user32.PostMessageW(target, down_msg, vk, make_key_lparam(vk, False, alt=alt))
-            time.sleep(0.025)
-            self.shm_plane.set_vk(vk, False)
-            user32.PostMessageW(target, up_msg, vk, make_key_lparam(vk, True, alt=alt))
-
-            if alt:
-                self.shm_plane.set_vk(VK_MENU, False)
-                self.shm_plane.set_vk(VK_LMENU, False)
-                user32.PostMessageW(target, WM_KEYUP, VK_MENU, make_key_lparam(VK_MENU, True))
-            if shift:
-                self.shm_plane.set_vk(VK_SHIFT, False)
-                self.shm_plane.set_vk(VK_LSHIFT, False)
-                user32.PostMessageW(target, WM_KEYUP, VK_SHIFT, make_key_lparam(VK_SHIFT, True))
-            if ctrl:
-                self.shm_plane.set_vk(VK_CONTROL, False)
-                self.shm_plane.set_vk(VK_LCONTROL, False)
-                user32.PostMessageW(target, WM_KEYUP, VK_CONTROL, make_key_lparam(VK_CONTROL, True))
+                self.shm_plane.set_vk(vk, True)
+                down_msg = WM_SYSKEYDOWN if alt else WM_KEYDOWN
+                up_msg = WM_SYSKEYUP if alt else WM_KEYUP
+                user32.PostMessageW(target, down_msg, vk, make_key_lparam(vk, False, alt=alt))
+                time.sleep(0.025)
+                self.shm_plane.set_vk(vk, False)
+                user32.PostMessageW(target, up_msg, vk, make_key_lparam(vk, True, alt=alt))
+            finally:
+                self.shm_plane.set_vk(vk, False)
+                if alt:
+                    self.shm_plane.set_vk(VK_MENU, False)
+                    self.shm_plane.set_vk(VK_LMENU, False)
+                    user32.PostMessageW(target, WM_KEYUP, VK_MENU, make_key_lparam(VK_MENU, True))
+                if shift:
+                    self.shm_plane.set_vk(VK_SHIFT, False)
+                    self.shm_plane.set_vk(VK_LSHIFT, False)
+                    user32.PostMessageW(target, WM_KEYUP, VK_SHIFT, make_key_lparam(VK_SHIFT, True))
+                if ctrl:
+                    self.shm_plane.set_vk(VK_CONTROL, False)
+                    self.shm_plane.set_vk(VK_LCONTROL, False)
+                    user32.PostMessageW(target, WM_KEYUP, VK_CONTROL, make_key_lparam(VK_CONTROL, True))
 
             return {"ok": True, "target": hex(target), "combo": combo}
 
     def clipboard_get(self) -> str:
         with self._lock:
+            if self._closed:
+                raise RuntimeError(f"Pod {self.pod_id} is closed")
             return self.shm_plane.get_clipboard_text()
 
     def clipboard_set(self, text: str) -> dict:
         with self._lock:
+            if self._closed:
+                raise RuntimeError(f"Pod {self.pod_id} is closed")
             self.shm_plane.set_clipboard_text(text)
             return {"ok": True, "clip_seq": int(self.shm.clip_seq), "len": len(text)}
 
@@ -781,6 +1135,7 @@ class AgentPod:
         max_width: int = 0,
         as_base64: bool = False,
         fmt: str = "PNG",
+        quality: int = 90,
     ) -> dict:
         """Lock-free on-demand GDI capture of this Pod's Virtual Monitor / Tile (never blocks mouse/keyboard input)."""
         attach_input_desktop()
@@ -831,11 +1186,57 @@ class AgentPod:
             res["path"] = out_path
         if as_base64 or not out_path:
             bio = io.BytesIO()
-            save_kwargs = {"quality": 75} if fmt_up == "JPEG" else {}
+            save_kwargs = {"quality": max(30, min(98, int(quality)))} if fmt_up == "JPEG" else {}
             img.save(bio, format=fmt_up, **save_kwargs)
             res["mime"] = "image/jpeg" if fmt_up == "JPEG" else "image/png"
             res["base64"] = base64.b64encode(bio.getvalue()).decode("ascii")
         return res
+
+    def screenshot_bytes(self, max_width: int = 1920, fmt: str = "JPEG", quality: int = 90) -> bytes | None:
+        """Fast raw-bytes GDI fallback capture without Base64 encode/decode overhead."""
+        attach_input_desktop()
+        x, y, w, h_px = self.slot.rect()
+        hdc_screen = user32.GetDC(None)
+        if not hdc_screen:
+            return None
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+        hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, w, h_px)
+        if not hdc_mem or not hbmp:
+            if hbmp:
+                gdi32.DeleteObject(hbmp)
+            if hdc_mem:
+                gdi32.DeleteDC(hdc_mem)
+            user32.ReleaseDC(None, hdc_screen)
+            return None
+        old = gdi32.SelectObject(hdc_mem, hbmp)
+        try:
+            if not gdi32.BitBlt(hdc_mem, 0, 0, w, h_px, hdc_screen, x, y, SRCCOPY):
+                return None
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = w
+            bmi.bmiHeader.biHeight = -h_px
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = BI_RGB
+            buf = ctypes.create_string_buffer(w * h_px * 4)
+            if gdi32.GetDIBits(hdc_mem, hbmp, 0, h_px, buf, ctypes.byref(bmi), DIB_RGB_COLORS) == 0:
+                return None
+            img = Image.frombuffer("RGB", (w, h_px), buf, "raw", "BGRX", 0, 1)
+        finally:
+            gdi32.SelectObject(hdc_mem, old)
+            gdi32.DeleteObject(hbmp)
+            gdi32.DeleteDC(hdc_mem)
+            user32.ReleaseDC(None, hdc_screen)
+
+        fmt_up = fmt.upper()
+        if max_width > 0 and img.width > max_width:
+            nh = max(1, int(img.height * (max_width / img.width)))
+            img = img.resize((max_width, nh), Image.Resampling.BILINEAR if fmt_up == "JPEG" else Image.Resampling.LANCZOS)
+        bio = io.BytesIO()
+        save_kwargs = {"quality": max(30, min(98, int(quality)))} if fmt_up == "JPEG" else {}
+        img.save(bio, format=fmt_up, **save_kwargs)
+        return bio.getvalue()
 
     def uia_snapshot(
         self,
@@ -954,15 +1355,18 @@ class AgentPod:
         work_files: list[dict] = []
         sandbox_files: list[dict] = []
 
-        # 1. Shared work volume (direct host pass-through via OpenFilePath)
-        if os.path.isdir(self.work_dir):
-            for root, _dirs, files in os.walk(self.work_dir):
+        # 1. Shared work volume (direct host pass-through via OpenFilePath) — never follow junctions/symlinks
+        if os.path.isdir(self.work_dir) and not _is_reparse_point(self.work_dir):
+            for root, dirs, files in os.walk(self.work_dir, followlinks=False):
+                dirs[:] = [d for d in dirs if not _is_reparse_point(os.path.join(root, d))]
                 for fn in files:
                     if ext and not fn.lower().endswith(ext):
                         continue
                     fp = os.path.join(root, fn)
+                    if _is_reparse_point(fp):
+                        continue
                     try:
-                        st = os.stat(fp)
+                        st = os.lstat(fp)
                         work_files.append({
                             "source": "work_dir",
                             "virtual_path": fp,
@@ -972,25 +1376,37 @@ class AgentPod:
                         })
                     except OSError:
                         pass
+                    if len(work_files) >= limit:
+                        break
+                if len(work_files) >= limit:
+                    break
 
-        # 2. Sandbox drive mirror (C:\Sandbox\<user>\<box>\drive\<L>\...)
+        # 2. Sandbox drive mirror (C:\Sandbox\<user>\<box>\drive\<L>\...) — never follow junctions/symlinks
         drive_root = os.path.join(self.sandbox_root, "drive") if self.sandbox_root else ""
-        if drive_root and os.path.isdir(drive_root):
-            for root, dirs, files in os.walk(drive_root):
-                if not include_cache:
-                    dirs[:] = [
-                        d for d in dirs
-                        if d.lower() not in skip_dirs and not any(d.lower().startswith(p) for p in skip_dirs if p.endswith("_"))
-                    ]
+        if drive_root and os.path.isdir(drive_root) and not _is_reparse_point(drive_root):
+            for root, dirs, files in os.walk(drive_root, followlinks=False):
+                dirs[:] = [
+                    d for d in dirs
+                    if not _is_reparse_point(os.path.join(root, d))
+                    and (
+                        include_cache
+                        or (
+                            d.lower() not in skip_dirs
+                            and not any(d.lower().startswith(p) for p in skip_dirs if p.endswith("_"))
+                        )
+                    )
+                ]
                 for fn in files:
                     if ext and not fn.lower().endswith(ext):
                         continue
                     fp = os.path.join(root, fn)
+                    if _is_reparse_point(fp):
+                        continue
                     rel = os.path.relpath(fp, drive_root)
                     parts = rel.split(os.sep, 1)
                     virt = f"{parts[0]}:\\{parts[1]}" if len(parts) == 2 else rel
                     try:
-                        st = os.stat(fp)
+                        st = os.lstat(fp)
                         sandbox_files.append({
                             "source": "sandbox",
                             "virtual_path": virt,
@@ -1000,6 +1416,8 @@ class AgentPod:
                         })
                     except OSError:
                         pass
+                    if len(sandbox_files) >= limit:
+                        break
                 if len(sandbox_files) >= limit:
                     break
 
@@ -1015,11 +1433,16 @@ class AgentPod:
 
     def export_file(self, sandbox_path: str, host_dest: str) -> dict:
         """
-        Copy a file generated inside the sandbox (either virtual path like 'D:\\out\\a.pdf'
-        or direct path under C:\\Sandbox\\<user>\\<box>\\...) to host_dest.
+        Safely copy a file generated inside this Pod's sandbox or work_dir to an allowed host export root.
+        Uses kernel handle resolution (GetFinalPathNameByHandleW) and reparse-point rejection to block
+        NTFS Junction / symlink escapes and TOCTOU races.
         """
         if not self.sandbox_root:
             raise RuntimeError("Sandbox root unknown")
+        if not isinstance(sandbox_path, str) or not sandbox_path.strip():
+            raise ValueError("sandbox_path is required")
+        if not isinstance(host_dest, str) or not host_dest.strip():
+            raise ValueError("host_dest is required")
 
         # Resolve virtual drive path (e.g. 'C:\foo\bar.txt') into sandbox mirror path
         cand = sandbox_path.strip()
@@ -1031,22 +1454,43 @@ class AgentPod:
         else:
             src = os.path.abspath(cand)
 
-        sb_abs = os.path.abspath(self.sandbox_root)
-        wk_abs = os.path.abspath(self.work_dir)
-        if not (src.lower().startswith(sb_abs.lower() + os.sep) or src.lower().startswith(wk_abs.lower() + os.sep)):
+        sb_real = os.path.realpath(self.sandbox_root)
+        wk_real = os.path.realpath(self.work_dir)
+        if not (_path_is_within(src, sb_real) or _path_is_within(src, wk_real)):
             raise PermissionError(f"Refusing to export path outside this Pod's sandbox/work_dir: {src}")
-        if not os.path.isfile(src):
+        if not os.path.exists(src):
             raise FileNotFoundError(f"Sandboxed file not found: {src}")
+        if _is_reparse_point(src) or _has_reparse_ancestor(src, sb_real if _path_is_within(src, sb_real) else wk_real):
+            raise PermissionError(f"Refusing to export symlink/junction reparse point: {src}")
 
-        dest = os.path.abspath(host_dest)
-        if os.path.isdir(dest) or host_dest.endswith(("\\", "/")):
-            os.makedirs(dest, exist_ok=True)
-            dest = os.path.join(dest, os.path.basename(src))
+        # Validate destination is strictly inside an allowed export root (prevents arbitrary host file overwrite)
+        dest_raw = os.path.abspath(host_dest.strip())
+        if os.path.isdir(dest_raw) or host_dest.strip().endswith(("\\", "/")):
+            dest = os.path.join(dest_raw, os.path.basename(src))
         else:
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            dest = dest_raw
 
-        shutil.copy2(src, dest)
-        return {"ok": True, "src": src, "dest": dest, "size": os.path.getsize(dest)}
+        allowed_roots = _allowed_export_roots(self.work_dir)
+        dest_parent_real = os.path.realpath(os.path.dirname(dest))
+        dest_final_check = os.path.join(dest_parent_real, os.path.basename(dest))
+        if not any(_path_is_within(dest_final_check, r) for r in allowed_roots):
+            raise PermissionError(
+                f"Refusing to write outside allowed export roots ({allowed_roots}): {dest}. "
+                "Set AGENTPOD_EXPORT_ROOT to authorize additional host export folders."
+            )
+        if _has_reparse_ancestor(dest_parent_real) or (os.path.exists(dest) and _is_reparse_point(dest)):
+            raise PermissionError(f"Refusing to write through symlink/junction destination: {dest}")
+
+        # Open source handle once, verify kernel-resolved final path on the live handle, and stream copy (TOCTOU-free)
+        with open(src, "rb") as src_f:
+            real_handle_path = _final_path_from_handle(src_f.fileno())
+            if not (_path_is_within(real_handle_path, sb_real) or _path_is_within(real_handle_path, wk_real)):
+                raise PermissionError(f"Refusing to export resolved path outside Pod sandbox/work_dir: {real_handle_path}")
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f, length=256 * 1024)
+
+        return {"ok": True, "src": real_handle_path, "dest": dest, "size": os.path.getsize(dest)}
 
     # -----------------------------------------------------------------------
     # Teardown
@@ -1058,6 +1502,9 @@ class AgentPod:
             time.sleep(0.3)
             self._uia_refs.clear()
             self._hidden_hwnds.clear()
+            self._win_cache.clear()
+            self._win_cache_ts = 0.0
+            self._drag_target_hwnd = 0
             if clean_files:
                 user = os.environ.get("USERNAME", "")
                 sb_dir = rf"C:\Sandbox\{user}\{self.box_name}"
@@ -1065,6 +1512,8 @@ class AgentPod:
                     shutil.rmtree(sb_dir, ignore_errors=True)
 
     def close(self, terminate_apps: bool = True, clean_files: bool = False):
-        if terminate_apps:
-            self.terminate(clean_files=clean_files)
-        self.shm_plane.close()
+        with self._lock:
+            self._closed = True
+            if terminate_apps:
+                self.terminate(clean_files=clean_files)
+            self.shm_plane.close()
