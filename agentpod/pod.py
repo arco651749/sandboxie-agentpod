@@ -18,6 +18,7 @@ import time
 from PIL import Image
 
 from .display_pool import TileSlot
+from .uia_engine import PodUiaSession, compute_uia_diff, draw_som_overlay
 from .shm import (
     MK_LBUTTON,
     MK_MBUTTON,
@@ -228,6 +229,10 @@ class AgentPod:
         self.created_at = time.time()
         self._lock = threading.RLock()
         self._uia_refs: dict[str, dict] = {}
+        self._uia_session = PodUiaSession()
+        self._last_uia_snapshot: dict | None = None
+        self._last_uia_windows: list[dict] | None = None
+        self._last_uia_ts: float = 0.0
         self._hidden_hwnds: set[int] = set()
         self._drag_target_hwnd: int = 0
         self._win_cache: list[dict] = []
@@ -1136,8 +1141,13 @@ class AgentPod:
         as_base64: bool = False,
         fmt: str = "PNG",
         quality: int = 90,
+        annotate_uia: bool = False,
     ) -> dict:
-        """Lock-free on-demand GDI capture of this Pod's Virtual Monitor / Tile (never blocks mouse/keyboard input)."""
+        """
+        Lock-free on-demand GDI capture of this Pod's Virtual Monitor / Tile.
+        When annotate_uia=True, paints Set-of-Mark (@1..@N) UIA bounding boxes & badges
+        onto the image and returns the matched elements list alongside the image.
+        """
         attach_input_desktop()
         if hwnd is not None:
             with self._lock:
@@ -1179,7 +1189,20 @@ class AgentPod:
             resample = Image.Resampling.BILINEAR if fmt_up == "JPEG" else Image.Resampling.LANCZOS
             img = img.resize((max_width, nh), resample)
 
+        som_elements: list[dict] | None = None
+        if annotate_uia:
+            try:
+                snap = self.uia_snapshot(hwnd=hwnd, max_nodes=120, include_text=False)
+                som_elements = snap.get("elements") or []
+                img = draw_som_overlay(img, som_elements, (x, y, w, h_px))
+            except Exception:
+                som_elements = []
+
         res: dict = {"ok": True, "width": img.width, "height": img.height, "rect": [x, y, w, h_px]}
+        if annotate_uia:
+            res["annotate_uia"] = True
+            res["uia_count"] = len(som_elements or [])
+            res["elements"] = som_elements or []
         if out_path:
             os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
             img.save(out_path, format=fmt_up)
@@ -1243,23 +1266,45 @@ class AgentPod:
         hwnd: int | str | None = None,
         filter_text: str | None = None,
         max_nodes: int = 200,
+        include_text: bool = False,
     ) -> dict:
-        """Cross-sandbox UIA tree snapshot assigning compact @1, @2, ... refs with Pod-normalized (u, v)."""
-        import uiautomation as auto
-
+        """
+        Lock-free cross-sandbox UIA tree snapshot assigning compact @1, @2, ... refs with Pod-normalized (u, v).
+        Uses native C++ agentpod_uia.dll (CUIAutomation8 + IUIAutomationCacheRequest + Web Wrapper Skip)
+        with automatic fallback to Python uiautomation if the DLL is unavailable.
+        """
         with self._lock:
+            if self._closed:
+                raise RuntimeError(f"Pod {self.pod_id} is closed")
             attach_input_desktop()
             root_hwnd = self._resolve_hwnd(hwnd)
-            mx, my, mw, mh = self.slot.rect()
+            mon_rect = self.slot.rect()
+
+        # Run native UIA traversal OUTSIDE self._lock so streaming & human input never stall!
+        snap: dict | None = None
+        if self._uia_session.available:
+            snap = self._uia_session.snapshot(
+                root_hwnd=root_hwnd,
+                mon_rect=mon_rect,
+                filter_text=filter_text,
+                max_elements=max(1, min(500, int(max_nodes))),
+                include_text=bool(include_text),
+            )
+
+        if snap is None:
+            # Fallback: legacy Python uiautomation traversal
+            import uiautomation as auto
+
+            mx, my, mw, mh = mon_rect
             interactive_types = {
                 "EditControl", "ButtonControl", "HyperlinkControl", "CheckBoxControl",
                 "RadioButtonControl", "ComboBoxControl", "MenuItemControl", "TabItemControl",
-                "ListItemControl", "DocumentControl", "TextControl",
+                "ListItemControl", "DocumentControl",
             }
-            refs: dict[str, dict] = {}
+            if include_text:
+                interactive_types.add("TextControl")
             items: list[dict] = []
             filt = filter_text.lower() if filter_text else None
-
             with auto.UIAutomationInitializerInThread():
                 ctrl = auto.ControlFromHandle(root_hwnd)
                 if not ctrl:
@@ -1283,7 +1328,7 @@ class AgentPod:
                             if 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0:
                                 ref = f"@{ref_idx}"
                                 ref_idx += 1
-                                entry = {
+                                items.append({
                                     "ref": ref,
                                     "type": ctype.replace("Control", ""),
                                     "name": name[:100],
@@ -1291,9 +1336,7 @@ class AgentPod:
                                     "v": v,
                                     "rect": [int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)],
                                     "hwnd": hex(root_hwnd),
-                                }
-                                refs[ref] = entry
-                                items.append(entry)
+                                })
                     if depth < 14:
                         try:
                             children = node.GetChildren()
@@ -1301,37 +1344,143 @@ class AgentPod:
                             children = []
                         for ch in reversed(children[:40]):
                             stack.append((ch, depth + 1))
+            snap = {
+                "ok": True,
+                "engine": "python_fallback",
+                "hwnd": hex(root_hwnd),
+                "visited": visited,
+                "count": len(items),
+                "elements": items,
+            }
 
+        cur_wins = self.list_windows()
+        refs = {el["ref"]: el for el in (snap.get("elements") or [])}
+        with self._lock:
             self._uia_refs = refs
-            return {"ok": True, "hwnd": hex(root_hwnd), "visited": visited, "count": len(items), "elements": items}
+            self._last_uia_snapshot = snap
+            self._last_uia_windows = cur_wins
+            self._last_uia_ts = time.time()
+        return snap
 
-    def uia_act(self, ref: str, button: str = "left", double: bool = False) -> dict:
-        """Click/activate an element by its @Ref from the latest uia_snapshot."""
+    def uia_diff(
+        self,
+        hwnd: int | str | None = None,
+        filter_text: str | None = None,
+        max_nodes: int = 200,
+    ) -> dict:
+        """
+        Visual Memory diff: captures a fresh UIA snapshot and compares against the previous
+        snapshot for this Pod, highlighting newly appeared #32770 dialogs, added/removed @Refs,
+        and value/toggle/expand/enabled state changes.
+        """
+        with self._lock:
+            prev_snap = self._last_uia_snapshot
+            prev_wins = self._last_uia_windows
+        curr_snap = self.uia_snapshot(hwnd=hwnd, filter_text=filter_text, max_nodes=max_nodes)
+        with self._lock:
+            curr_wins = self._last_uia_windows
+        diff = compute_uia_diff(prev_snap, curr_snap, prev_wins, curr_wins)
+        diff["engine"] = curr_snap.get("engine", "unknown")
+        diff["elapsed_ms"] = curr_snap.get("elapsed_ms", 0)
+        diff["total_elements"] = curr_snap.get("count", 0)
+        return diff
+
+    def uia_act(
+        self,
+        ref: str,
+        button: str = "left",
+        double: bool = False,
+        mode: str = "auto",
+        source: str = "agent",
+    ) -> dict:
+        """
+        Dual-track semantic trigger on a @Ref from the latest uia_snapshot:
+          1. Prefer native UIA Pattern (Invoke / Toggle / SelectionItem / ExpandCollapse / LegacyIAccessible)
+             when button=='left' and not double and mode != 'click'.
+          2. Automatically fall back to AgentPod virtual (u, v) click if Pattern is unsupported.
+        """
+        self._check_actor(source)
         with self._lock:
             if ref not in self._uia_refs:
                 raise KeyError(f"Unknown ref {ref!r}. Call uia_snapshot first.")
-            el = self._uia_refs[ref]
-            res = self.click(el["u"], el["v"], button=button, double=double, hwnd=el["hwnd"], coord_space="pod")
-            res["ref"] = ref
-            res["element"] = el["name"]
-            return res
+            el = dict(self._uia_refs[ref])
 
-    def uia_fill(self, ref: str, text: str, clear_first: bool = True, submit: bool = False) -> dict:
-        """Focus a @Ref input element and fill Unicode text via this Pod's isolated clipboard."""
+        m = (mode or "auto").strip().lower()
+        if m not in ("auto", "invoke", "toggle", "expand", "collapse", "select", "click"):
+            raise ValueError(f"Unsupported uia_act mode {mode!r}; allowed: auto, invoke, toggle, expand, collapse, select, click")
+
+        if button == "left" and not double and m != "click" and self._uia_session.available:
+            ok, method = self._uia_session.act_ref(ref, mode=m)
+            if ok:
+                return {
+                    "ok": True,
+                    "ref": ref,
+                    "element": el.get("name", ""),
+                    "method": method,
+                    "u": el["u"],
+                    "v": el["v"],
+                    "hwnd": el["hwnd"],
+                }
+
+        res = self.click(el["u"], el["v"], button=button, double=double, hwnd=el["hwnd"], coord_space="pod", source=source)
+        res["ref"] = ref
+        res["element"] = el.get("name", "")
+        res["method"] = "virtual_click_fallback"
+        return res
+
+    def uia_fill(
+        self,
+        ref: str,
+        text: str,
+        clear_first: bool = True,
+        submit: bool = False,
+        source: str = "agent",
+    ) -> dict:
+        """
+        Dual-track semantic fill on a @Ref input element:
+          1. Prefer native UIA ValuePattern::SetValue (0ms instant fill with read-back verification)
+             when clear_first=True.
+          2. Automatically fall back to virtual click + Ctrl+A + isolated clipboard paste_text.
+        """
+        self._check_actor(source)
         with self._lock:
             if ref not in self._uia_refs:
                 raise KeyError(f"Unknown ref {ref!r}. Call uia_snapshot first.")
-            el = self._uia_refs[ref]
-            self.click(el["u"], el["v"], hwnd=el["hwnd"], coord_space="pod")
+            el = dict(self._uia_refs[ref])
+
+        method = "virtual_paste_fallback"
+        filled_natively = False
+        if clear_first and self._uia_session.available:
+            ok, pat_method = self._uia_session.fill_ref(ref, text)
+            if ok:
+                filled_natively = True
+                method = pat_method or "ValuePattern"
+
+        if not filled_natively:
+            self.click(el["u"], el["v"], hwnd=el["hwnd"], coord_space="pod", source=source)
             time.sleep(0.08)
             if clear_first:
-                self.hotkey("ctrl+a", hwnd=el["hwnd"])
+                self.hotkey("ctrl+a", hwnd=el["hwnd"], source=source)
                 time.sleep(0.04)
-            self.paste_text(text, hwnd=el["hwnd"])
-            if submit:
+            self.paste_text(text, hwnd=el["hwnd"], source=source)
+
+        if submit:
+            if filled_natively:
+                # Focus element before sending Enter so web forms submit cleanly
+                self.click(el["u"], el["v"], hwnd=el["hwnd"], coord_space="pod", source=source)
+                time.sleep(0.04)
+            else:
                 time.sleep(0.05)
-                self.hotkey("enter", hwnd=el["hwnd"])
-            return {"ok": True, "ref": ref, "element": el["name"], "chars": len(text), "submitted": submit}
+            self.hotkey("enter", hwnd=el["hwnd"], source=source)
+
+        return {
+            "ok": True,
+            "ref": ref,
+            "element": el.get("name", ""),
+            "method": method,
+            "chars": len(text),
+            "submitted": submit,
+        }
 
     # -----------------------------------------------------------------------
     # File Discovery & Export (Sandbox -> Host & Shared Work Volume)
@@ -1516,4 +1665,5 @@ class AgentPod:
             self._closed = True
             if terminate_apps:
                 self.terminate(clean_files=clean_files)
+            self._uia_session.close()
             self.shm_plane.close()

@@ -149,7 +149,7 @@ def test_http_ws_security_and_hardening():
         assert st == 400, f"Expected 400 on bad pod_id, got {st}"
 
         # Create valid pod
-        st, _, body = http_raw(f"{base}/pods", "POST", auth_h, json.dumps({"pod_id": "sec_pod"}).encode())
+        st, _, body = http_raw(f"{base}/pods", "POST", auth_h, json.dumps({"pod_id": "sec_pod", "box": "AgentPod_7"}).encode())
         assert st == 201, f"Create pod failed ({st}): {body}"
         pod_info = json.loads(body)
 
@@ -256,7 +256,7 @@ def test_http_ws_security_and_hardening():
         assert proc.returncode == 0, f"MCP exited {proc.returncode}: {err}"
         resps = [json.loads(ln) for ln in out.strip().splitlines() if ln.strip()]
         tools = resps[1]["result"]["tools"]
-        assert len(tools) == 22, f"Expected 22 MCP tools, got {len(tools)}"
+        assert len(tools) == 23, f"Expected 23 MCP tools, got {len(tools)}"
         assert resps[2]["result"].get("isError") is True, f"Expected isError=True on 404, got: {resps[2]}"
         print(f"  OK: MCP Server verified ({len(tools)} tools, 404 properly returned isError=True)")
 

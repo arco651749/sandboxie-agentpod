@@ -25,7 +25,7 @@ description: 多 Agent 零干擾 Windows GUI 虛擬工作區平台（AgentPod）
    - **從沙盒內部撈取**：若程式把檔案存到 `Downloads`、`Desktop` 或其他沙盒路徑，呼叫 `pod_files(pod_id)` 列出 `work_dir` 與沙盒內所有檔案（同時回傳 `virtual_path` 與 `host_path`），再呼叫 `pod_export(pod_id, sandbox_path=..., host_dest=...)` 安全複製到允許的主機匯出目錄（預設 `D:\AgentPod_Work` 或 `%TEMP%`，或以 `AGENTPOD_EXPORT_ROOT` 擴充）。
 6. **清理回收**：任務完成並確認檔案已取回後，呼叫 `pod_destroy(pod_id)` 終止沙盒行程並釋放 Tile 與共享記憶體（預設 `clean_files=False` 會保留沙盒內的瀏覽器登入 Profile）。
 
-## 2. MCP 工具一覽（22 Tools）
+## 2. MCP 工具一覽（23 Tools）
 
 | 分類 | 工具名稱 | 主要參數與用途 |
 |------|----------|----------------|
@@ -37,10 +37,11 @@ description: 多 Agent 零干擾 Windows GUI 虛擬工作區平台（AgentPod）
 | | `pod_launch_firefox` | `pod_id`, `url?`, `profile?`, `import_host_profile?`, `host_profile?` — 啟動隔離 Firefox（支援匯入主機書籤、套件與登入態） |
 | | `pod_windows` | `pod_id` — 列出該 Pod 內所有可見視窗與 HWND |
 | | `pod_focus` | `pod_id`, `hwnd` — 切換該 Pod 內部的虛擬前景視窗（不搶實體焦點） |
-| **視覺與 UIA 感知** | `pod_screenshot` | `pod_id`, `max_width?` (`1920`), `format?` (`JPEG`/`PNG`), `quality?` (`92`), `hwnd?` — 擷取該 Pod 原生高畫質截圖 |
-| | `pod_uia_snapshot` | `pod_id`, `filter?`, `hwnd?` — 掃描 UIA 控制項並產生 `@1`, `@2` 參考標籤 |
-| | `pod_uia_act` | `pod_id`, `ref`, `button?`, `double?` — 依 `@Ref` 點擊控制項 |
-| | `pod_uia_fill` | `pod_id`, `ref`, `text`, `submit?` — 聚焦 `@Ref` 並透過隔離剪貼簿填入文字 |
+| **視覺與 UIA 感知** | `pod_screenshot` | `pod_id`, `max_width?` (`1920`), `format?` (`JPEG`/`PNG`), `quality?` (`92`), `annotate_uia?` (`False`), `hwnd?` — 擷取高畫質截圖（開啟 `annotate_uia=True` 可疊畫 Set-of-Mark `@1..@N` 編號框） |
+| | `pod_uia_snapshot` | `pod_id`, `filter?`, `max_nodes?`, `include_text?`, `hwnd?` — 原生 C++ `CUIAutomation8` + `CacheRequest` 跨沙盒穿透掃描 UIA 並產生 `@1`, `@2` 標籤與狀態 |
+| | `pod_uia_diff` | `pod_id`, `filter?`, `max_nodes?`, `hwnd?` — Visual Memory 差異比對：僅回報新彈窗 `#32770`、增刪 `@Ref` 與狀態變化 |
+| | `pod_uia_act` | `pod_id`, `ref`, `mode?` (`auto`/`invoke`/`toggle`/`expand`/`collapse`/`select`/`click`), `button?`, `double?` — 雙軌語意觸發（優先原生 Pattern，失敗自動降級虛擬點擊） |
+| | `pod_uia_fill` | `pod_id`, `ref`, `text`, `submit?` — 雙軌填入（優先 0ms `ValuePattern::SetValue`，失敗降級虛擬點擊＋隔離剪貼簿貼上） |
 | **背景虛擬輸入** | `pod_click` | `pod_id`, `u`, `v`, `button?`, `double?`, `hwnd?` — 正規化座標背景點擊 |
 | | `pod_drag` | `pod_id`, `u1`, `v1`, `u2`, `v2`, `button?`, `steps?`, `duration?` — 背景拖曳（支援 3D 中鍵旋轉） |
 | | `pod_wheel` | `pod_id`, `u?`, `v?`, `delta?`, `hwnd?` — 背景滾輪捲動（負值向下） |

@@ -333,8 +333,17 @@ def make_handler(
                         quality = max(30, min(98, int(qs.get("quality", ["90"])[0])))
                         hwnd = qs.get("hwnd", [None])[0]
                         raw_mode = qs.get("raw", ["0"])[0] in ("1", "true", "yes")
+                        annotate_uia = qs.get("annotate_uia", ["0"])[0] in ("1", "true", "yes")
                         # Never accept out_path on GET to prevent arbitrary host disk writes via GET
-                        res = pod.screenshot(out_path=None, hwnd=hwnd, max_width=max_w, as_base64=True, fmt=fmt, quality=quality)
+                        res = pod.screenshot(
+                            out_path=None,
+                            hwnd=hwnd,
+                            max_width=max_w,
+                            as_base64=True,
+                            fmt=fmt,
+                            quality=quality,
+                            annotate_uia=annotate_uia,
+                        )
                         if raw_mode:
                             img_bytes = base64.b64decode(res["base64"])
                             self._send_bytes(img_bytes, res["mime"])
@@ -512,12 +521,21 @@ def make_handler(
                             hwnd=body.get("hwnd"),
                             filter_text=body.get("filter"),
                             max_nodes=int(body.get("max_nodes", 200)),
+                            include_text=bool(body.get("include_text", False)),
+                        )
+                    elif action == "uia/diff":
+                        res = pod.uia_diff(
+                            hwnd=body.get("hwnd"),
+                            filter_text=body.get("filter"),
+                            max_nodes=int(body.get("max_nodes", 200)),
                         )
                     elif action == "uia/act":
                         res = pod.uia_act(
                             ref=body["ref"],
                             button=body.get("button", "left"),
                             double=bool(body.get("double", False)),
+                            mode=body.get("mode", "auto"),
+                            source=body.get("source", "agent"),
                         )
                     elif action == "uia/fill":
                         res = pod.uia_fill(
@@ -525,6 +543,7 @@ def make_handler(
                             text=body["text"],
                             clear_first=bool(body.get("clear_first", True)),
                             submit=bool(body.get("submit", False)),
+                            source=body.get("source", "agent"),
                         )
                     elif action == "export":
                         res = pod.export_file(

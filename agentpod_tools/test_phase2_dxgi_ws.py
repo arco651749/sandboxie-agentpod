@@ -197,7 +197,7 @@ def test_3_ws_pod_closed_and_clean_stop():
         # Create a test pod
         req = urllib.request.Request(
             f"{base}/pods",
-            data=json.dumps({"pod_id": "p2_ws_pod"}).encode("utf-8"),
+            data=json.dumps({"pod_id": "p2_ws_pod", "box": "AgentPod_8"}).encode("utf-8"),
             headers=headers,
             method="POST",
         )
@@ -306,13 +306,13 @@ def test_5_frontend_and_docs_static():
     plugin_json = json.loads((ROOT / "agentpod_plugin" / "plugin.json").read_text(encoding="utf-8"))
     skill_md = (ROOT / "agentpod_plugin" / "skills" / "agentpod" / "SKILL.md").read_text(encoding="utf-8")
 
-    # Verify MCP server lists 22 tools and SKILL.md documents all of them
+    # Verify MCP server lists 23 tools and SKILL.md documents all of them
     mcp_src = (ROOT / "agentpod" / "mcp_server.py").read_text(encoding="utf-8")
     mcp_tools = set(re.findall(r'"name":\s*"(pod_[a-z0-9_]+)"', mcp_src))
-    assert len(mcp_tools) == 22, f"Expected 22 MCP tools in mcp_server.py, found {len(mcp_tools)}: {sorted(mcp_tools)}"
+    assert len(mcp_tools) == 23, f"Expected 23 MCP tools in mcp_server.py, found {len(mcp_tools)}: {sorted(mcp_tools)}"
     missing_in_skill = [t for t in sorted(mcp_tools) if t not in skill_md]
     assert not missing_in_skill, f"Tools missing from SKILL.md: {missing_in_skill}"
-    assert "22" in plugin_json.get("description", ""), "plugin.json description does not reflect 22 tools"
+    assert "23" in plugin_json.get("description", ""), "plugin.json description does not reflect 23 tools"
     print(f"  OK: annotator.js uses pure vector undo (0 getImageData), all {len(mcp_tools)} MCP tools synced in SKILL.md & plugin.json")
 
 

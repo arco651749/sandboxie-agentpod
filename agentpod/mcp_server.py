@@ -208,7 +208,7 @@ TOOLS = [
     },
     {
         "name": "pod_screenshot",
-        "description": "Capture an on-demand screenshot of the AgentPod's Virtual Monitor tile (returned directly as an image content block).",
+        "description": "Capture an on-demand screenshot of the AgentPod's Virtual Monitor tile (returned directly as an image content block). Set annotate_uia=true to overlay Set-of-Mark (@1..@N) UIA bounding boxes and badges.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -217,31 +217,49 @@ TOOLS = [
                 "format": {"type": "string", "enum": ["JPEG", "PNG"], "default": "JPEG"},
                 "quality": {"type": "integer", "default": 92},
                 "hwnd": {"type": "string"},
+                "annotate_uia": {"type": "boolean", "default": False, "description": "Overlay Set-of-Mark (@1..@N) interactive UIA boxes onto the screenshot"},
             },
             "required": ["pod_id"],
         },
     },
     {
         "name": "pod_uia_snapshot",
-        "description": "Inspect interactive UIA elements inside an AgentPod window, returning compact @1, @2, ... refs with (u, v) coords.",
+        "description": "Inspect interactive UIA elements inside an AgentPod window via native C++ CUIAutomation8 + CacheRequest (with Web Wrapper Skip), returning compact @1, @2, ... refs with (u, v) coords and states.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "pod_id": {"type": "string"},
                 "filter": {"type": "string"},
                 "hwnd": {"type": "string"},
+                "max_nodes": {"type": "integer", "default": 200},
+                "include_text": {"type": "boolean", "default": False},
+            },
+            "required": ["pod_id"],
+        },
+    },
+    {
+        "name": "pod_uia_diff",
+        "description": "Visual Memory diff: capture a fresh UIA snapshot and return only newly opened #32770 dialogs/windows, added/removed @Refs, and value/toggle/expand/enabled state changes since the previous snapshot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pod_id": {"type": "string"},
+                "filter": {"type": "string"},
+                "hwnd": {"type": "string"},
+                "max_nodes": {"type": "integer", "default": 200},
             },
             "required": ["pod_id"],
         },
     },
     {
         "name": "pod_uia_act",
-        "description": "Click/activate an element by its @Ref from pod_uia_snapshot.",
+        "description": "Dual-track semantic trigger on a @Ref from pod_uia_snapshot: tries native UIA Pattern (Invoke/Toggle/Select/Expand/Collapse/LegacyIAccessible) first, automatically falling back to virtual (u, v) click.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "pod_id": {"type": "string"},
                 "ref": {"type": "string"},
+                "mode": {"type": "string", "enum": ["auto", "invoke", "toggle", "expand", "collapse", "select", "click"], "default": "auto"},
                 "button": {"type": "string", "default": "left"},
                 "double": {"type": "boolean", "default": False},
             },
@@ -250,7 +268,7 @@ TOOLS = [
     },
     {
         "name": "pod_uia_fill",
-        "description": "Focus a @Ref input element and fill Unicode text via the Pod's isolated clipboard.",
+        "description": "Dual-track semantic fill on a @Ref input element: tries instant native UIA ValuePattern::SetValue first (with verification), automatically falling back to virtual click + isolated clipboard paste.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -366,15 +384,26 @@ def dispatch_tool(name: str, args: dict) -> list[dict]:
                 ("hwnd", args.get("hwnd")),
                 ("format", args.get("format", "JPEG")),
                 ("quality", args.get("quality", 92)),
+                ("annotate_uia", "1" if args.get("annotate_uia") else None),
             ] if v is not None and v != ""
         })
         res = _http("GET", f"/pods/{pid}/screenshot?{qs}")
+        meta = {"width": res["width"], "height": res["height"], "rect": res["rect"]}
+        if res.get("annotate_uia"):
+            meta["annotate_uia"] = True
+            meta["uia_count"] = res.get("uia_count", 0)
+            meta["elements"] = [
+                {"ref": e.get("ref"), "type": e.get("type"), "name": e.get("name"), "u": e.get("u"), "v": e.get("v")}
+                for e in (res.get("elements") or [])
+            ]
         return [
             {"type": "image", "data": res["base64"], "mimeType": res["mime"]},
-            {"type": "text", "text": json.dumps({"width": res["width"], "height": res["height"], "rect": res["rect"]})},
+            {"type": "text", "text": json.dumps(meta, ensure_ascii=False)},
         ]
     elif name == "pod_uia_snapshot":
         res = _http("POST", f"/pods/{pid}/uia", args)
+    elif name == "pod_uia_diff":
+        res = _http("POST", f"/pods/{pid}/uia/diff", args)
     elif name == "pod_uia_act":
         res = _http("POST", f"/pods/{pid}/uia/act", args)
     elif name == "pod_uia_fill":

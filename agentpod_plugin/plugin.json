@@ -1,7 +1,7 @@
 {
   "name": "antigravity-agentpod",
   "displayName": "AgentPod",
-  "description": "多 Agent 零干擾獨立沙盒工作站：1 Agent = 1 Sandboxie Box + 1 虛擬螢幕切片 + 獨立鼠鍵與剪貼簿，附帶 60 FPS DXGI 側邊欄即時監控、人機無縫接管、向量截圖標註討論與 22 個 MCP 工具。",
+  "description": "多 Agent 零干擾獨立沙盒工作站：1 Agent = 1 Sandboxie Box + 1 虛擬螢幕切片 + 獨立鼠鍵與剪貼簿，附帶 60 FPS DXGI 側邊欄即時監控、原生 C++ UIA / SoM 疊標感知、人機無縫接管、向量截圖標註討論與 23 個 MCP 工具。",
   "logo": "assets/logo.svg",
   "version": "0.1.0",
   "suggestedPrompts": [
