@@ -3,8 +3,7 @@ param(
     [string]$InstallDir = "C:\Program Files\Sandboxie-Plus",
     [string]$BuiltDll = "D:\AntiGravity\sandboxie-plus\Sandboxie\Bin\x64\SbieRelease\SbieDll.dll",
     [string]$IniPath = "C:\Windows\Sandboxie.ini",
-    [string]$Pod1Rect = "2029,-920,1280,720",
-    [string]$Pod2Rect = "3309,-920,1280,720"
+    [int]$PodCount = 8
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,8 +16,7 @@ if (-not $isAdmin) {
         "-InstallDir", "`"$InstallDir`"",
         "-BuiltDll", "`"$BuiltDll`"",
         "-IniPath", "`"$IniPath`"",
-        "-Pod1Rect", "`"$Pod1Rect`"",
-        "-Pod2Rect", "`"$Pod2Rect`""
+        "-PodCount", "$PodCount"
     )
     if ($Restore) { $argList += "-Restore" }
     Write-Host "Requesting Administrator elevation via UAC..."
@@ -71,35 +69,27 @@ if ($Restore) {
     }
     Write-Host "[3/4] Deployed AgentPod SbieDll.dll -> $targetDll"
 
-    # Ensure [AgentPod_1] and [AgentPod_2] sections exist in Sandboxie.ini
+    # Provision [AgentPod_1] .. [AgentPod_$PodCount] pool sections in Sandboxie.ini
+    # Actual Virtual Monitor / Tile coordinates are assigned dynamically by AgentPod Daemon via SHM.
     $iniContent = Get-Content -Path $IniPath -Raw -Encoding Unicode
-    $iniContent = [regex]::Replace($iniContent, "(?ms)\r?\n\[AgentPod_1\].*?(?=\r?\n\[|\z)", "")
-    $iniContent = [regex]::Replace($iniContent, "(?ms)\r?\n\[AgentPod_2\].*?(?=\r?\n\[|\z)", "")
+    $iniContent = [regex]::Replace($iniContent, "(?ms)\r?\n\[AgentPod_\d+\].*?(?=\r?\n\[|\z)", "")
 
-    $podSections = @"
-
-[AgentPod_1]
-Enabled=y
-ConfigLevel=10
-AgentPod=y
-AgentPodRect=$Pod1Rect
-OpenIpcPath=*\BaseNamedObjects*\SbieAgentPod_AgentPod_1
-Template=AutoRecoverIgnore
-Template=LingerPrograms
-Template=SkipHook
-
-[AgentPod_2]
-Enabled=y
-ConfigLevel=10
-AgentPod=y
-AgentPodRect=$Pod2Rect
-OpenIpcPath=*\BaseNamedObjects*\SbieAgentPod_AgentPod_2
-Template=AutoRecoverIgnore
-Template=LingerPrograms
-Template=SkipHook
-"@
-    Set-Content -Path $IniPath -Value ($iniContent.TrimEnd() + "`r`n" + $podSections.TrimStart()) -Encoding Unicode
-    Write-Host "[3/4] Updated $IniPath with [AgentPod_1] ($Pod1Rect) and [AgentPod_2] ($Pod2Rect)"
+    $sb = New-Object System.Text.StringBuilder
+    for ($i = 1; $i -le $PodCount; $i++) {
+        $box = "AgentPod_$i"
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("[$box]")
+        [void]$sb.AppendLine("Enabled=y")
+        [void]$sb.AppendLine("ConfigLevel=10")
+        [void]$sb.AppendLine("AgentPod=y")
+        [void]$sb.AppendLine("HideMessage=2189")
+        [void]$sb.AppendLine("OpenIpcPath=*\BaseNamedObjects*\SbieAgentPod_$box")
+        [void]$sb.AppendLine("Template=AutoRecoverIgnore")
+        [void]$sb.AppendLine("Template=LingerPrograms")
+        [void]$sb.AppendLine("Template=SkipHook")
+    }
+    Set-Content -Path $IniPath -Value ($iniContent.TrimEnd() + "`r`n" + $sb.ToString().TrimStart()) -Encoding Unicode
+    Write-Host "[3/4] Provisioned $PodCount AgentPod boxes (AgentPod_1..AgentPod_$PodCount) in $IniPath (with HideMessage=2189)"
 }
 
 Write-Host "[4/4] Starting SbieSvc and reloading configuration..."

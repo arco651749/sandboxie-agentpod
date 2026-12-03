@@ -1,0 +1,315 @@
+"""
+Static Virtual Monitor Pool & Logical Tile Slot Allocator (Amyuni usbmmidd_v2).
+Supports both 1-Pod-per-Monitor and Logical Tile Slicing (e.g., 2x2 tiles on a 4K virtual display),
+allowing up to 8-16 concurrent non-overlapping AgentPods without hot-plugging displays mid-run.
+"""
+from dataclasses import dataclass
+import ctypes
+from ctypes import wintypes
+import threading
+import time
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+GUID_DEVINTERFACE_USBMMIDD = GUID(
+    0xB5FFD75F,
+    0xDA40,
+    0x4353,
+    (ctypes.c_ubyte * 8)(0x8F, 0xF8, 0xB6, 0xDA, 0xF6, 0xF1, 0xD8, 0xCA),
+)
+
+DIGCF_PRESENT = 0x00000002
+DIGCF_DEVICEINTERFACE = 0x00000010
+IOCTL_PLUG_MONITOR = 0x23340C
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
+OPEN_EXISTING = 3
+INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+ENUM_CURRENT_SETTINGS = 0xFFFFFFFF
+DISPLAY_DEVICE_ACTIVE = 0x00000001
+DISPLAY_DEVICE_PRIMARY_DEVICE = 0x00000004
+
+
+class SP_DEVICE_INTERFACE_DATA(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("InterfaceClassGuid", GUID),
+        ("Flags", wintypes.DWORD),
+        ("Reserved", ctypes.c_size_t),
+    ]
+
+
+class DISPLAY_DEVICEW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("DeviceName", wintypes.WCHAR * 32),
+        ("DeviceString", wintypes.WCHAR * 128),
+        ("StateFlags", wintypes.DWORD),
+        ("DeviceID", wintypes.WCHAR * 128),
+        ("DeviceKey", wintypes.WCHAR * 128),
+    ]
+
+
+class POINTL(ctypes.Structure):
+    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+class DEVMODEW(ctypes.Structure):
+    _fields_ = [
+        ("dmDeviceName", wintypes.WCHAR * 32),
+        ("dmSpecVersion", wintypes.WORD),
+        ("dmDriverVersion", wintypes.WORD),
+        ("dmSize", wintypes.WORD),
+        ("dmDriverExtra", wintypes.WORD),
+        ("dmFields", wintypes.DWORD),
+        ("dmPosition", POINTL),
+        ("dmDisplayOrientation", wintypes.DWORD),
+        ("dmDisplayFixedOutput", wintypes.DWORD),
+        ("dmColor", ctypes.c_short),
+        ("dmDuplex", ctypes.c_short),
+        ("dmYResolution", ctypes.c_short),
+        ("dmTTOption", ctypes.c_short),
+        ("dmCollate", ctypes.c_short),
+        ("dmFormName", wintypes.WCHAR * 32),
+        ("dmLogPixels", wintypes.WORD),
+        ("dmBitsPerPel", wintypes.DWORD),
+        ("dmPelsWidth", wintypes.DWORD),
+        ("dmPelsHeight", wintypes.DWORD),
+        ("dmDisplayFlags", wintypes.DWORD),
+        ("dmDisplayFrequency", wintypes.DWORD),
+        ("dmICMMethod", wintypes.DWORD),
+        ("dmICMIntent", wintypes.DWORD),
+        ("dmMediaType", wintypes.DWORD),
+        ("dmDitherType", wintypes.DWORD),
+        ("dmReserved1", wintypes.DWORD),
+        ("dmReserved2", wintypes.DWORD),
+        ("dmPanningWidth", wintypes.DWORD),
+        ("dmPanningHeight", wintypes.DWORD),
+    ]
+
+
+_setupapi = ctypes.WinDLL("setupapi", use_last_error=True)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+_setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.POINTER(GUID), wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD]
+_setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+_setupapi.SetupDiEnumDeviceInterfaces.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(GUID), wintypes.DWORD, ctypes.POINTER(SP_DEVICE_INTERFACE_DATA)
+]
+_setupapi.SetupDiEnumDeviceInterfaces.restype = wintypes.BOOL
+_setupapi.SetupDiGetDeviceInterfaceDetailW.argtypes = [
+    ctypes.c_void_p, ctypes.POINTER(SP_DEVICE_INTERFACE_DATA), ctypes.c_void_p,
+    wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p
+]
+_setupapi.SetupDiGetDeviceInterfaceDetailW.restype = wintypes.BOOL
+_setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+
+_kernel32.CreateFileW.argtypes = [
+    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE
+]
+_kernel32.CreateFileW.restype = wintypes.HANDLE
+_kernel32.DeviceIoControl.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p
+]
+_kernel32.DeviceIoControl.restype = wintypes.BOOL
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+_user32.EnumDisplayDevicesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(DISPLAY_DEVICEW), wintypes.DWORD]
+_user32.EnumDisplayDevicesW.restype = wintypes.BOOL
+_user32.EnumDisplaySettingsW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(DEVMODEW)]
+_user32.EnumDisplaySettingsW.restype = wintypes.BOOL
+
+
+@dataclass
+class TileSlot:
+    slot_id: str
+    monitor_name: str
+    x: int
+    y: int
+    w: int
+    h: int
+    assigned_pod: str | None = None
+
+    def rect(self) -> tuple[int, int, int, int]:
+        return (self.x, self.y, self.w, self.h)
+
+    def to_dict(self) -> dict:
+        return {
+            "slot_id": self.slot_id,
+            "monitor_name": self.monitor_name,
+            "rect": [self.x, self.y, self.w, self.h],
+            "assigned_pod": self.assigned_pod,
+        }
+
+
+def list_active_displays() -> list[dict]:
+    displays = []
+    idx = 0
+    while True:
+        dd = DISPLAY_DEVICEW()
+        dd.cb = ctypes.sizeof(DISPLAY_DEVICEW)
+        if not _user32.EnumDisplayDevicesW(None, idx, ctypes.byref(dd), 0):
+            break
+        idx += 1
+        if not (dd.StateFlags & DISPLAY_DEVICE_ACTIVE):
+            continue
+        dm = DEVMODEW()
+        dm.dmSize = ctypes.sizeof(DEVMODEW)
+        if not _user32.EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
+            continue
+        displays.append({
+            "name": dd.DeviceName,
+            "adapter": dd.DeviceString,
+            "primary": bool(dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE),
+            "is_virtual": ("USB Mobile Monitor" in dd.DeviceString) or ("Virtual" in dd.DeviceString),
+            "x": int(dm.dmPosition.x),
+            "y": int(dm.dmPosition.y),
+            "w": int(dm.dmPelsWidth),
+            "h": int(dm.dmPelsHeight),
+        })
+    return displays
+
+
+def _find_usbmmidd_device_path() -> str:
+    hdev = _setupapi.SetupDiGetClassDevsW(
+        ctypes.byref(GUID_DEVINTERFACE_USBMMIDD), None, None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
+    )
+    if not hdev or hdev == INVALID_HANDLE_VALUE:
+        raise RuntimeError("usbmmidd driver not found")
+    try:
+        ifdata = SP_DEVICE_INTERFACE_DATA()
+        ifdata.cbSize = ctypes.sizeof(SP_DEVICE_INTERFACE_DATA)
+        if not _setupapi.SetupDiEnumDeviceInterfaces(
+            hdev, None, ctypes.byref(GUID_DEVINTERFACE_USBMMIDD), 0, ctypes.byref(ifdata)
+        ):
+            raise RuntimeError("usbmmidd interface not found")
+        req_size = wintypes.DWORD(0)
+        _setupapi.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(ifdata), None, 0, ctypes.byref(req_size), None)
+        buf = ctypes.create_string_buffer(req_size.value)
+        ctypes.cast(buf, ctypes.POINTER(wintypes.DWORD))[0] = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+        if not _setupapi.SetupDiGetDeviceInterfaceDetailW(
+            hdev, ctypes.byref(ifdata), buf, req_size.value, None, None
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return ctypes.wstring_at(ctypes.addressof(buf) + 4)
+    finally:
+        _setupapi.SetupDiDestroyDeviceInfoList(hdev)
+
+
+def send_plug_ioctl(plug_in: bool):
+    path = _find_usbmmidd_device_path()
+    h = _kernel32.CreateFileW(
+        path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None, OPEN_EXISTING, 0, None
+    )
+    if h == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        in_buf = (ctypes.c_ubyte * 4)(0x10 if plug_in else 0x00, 0x00, 0x00, 0x00)
+        returned = wintypes.DWORD(0)
+        if not _kernel32.DeviceIoControl(h, IOCTL_PLUG_MONITOR, in_buf, 4, None, 0, ctypes.byref(returned), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        _kernel32.CloseHandle(h)
+
+
+def ensure_virtual_monitors(target_count: int) -> list[dict]:
+    """Ensure at least target_count (0..4) virtual monitors are mounted via usbmmidd_v2."""
+    target_count = max(0, min(4, target_count))
+    for _ in range(8):
+        cur = [d for d in list_active_displays() if d["is_virtual"] and not d["primary"]]
+        if len(cur) == target_count:
+            break
+        send_plug_ioctl(len(cur) < target_count)
+        time.sleep(0.8)
+    return [d for d in list_active_displays() if d["is_virtual"] and not d["primary"]]
+
+
+class DisplayPool:
+    """
+    Manages non-overlapping Virtual Monitor & Logical Tile slots.
+    Automatically slices large virtual displays (e.g. 3840x2160 -> 2x2 = 4 tiles of 1920x1080)
+    or keeps 1920x1080 monitors as 1 full tile (or 2x1 if min_tile_w <= 960).
+    """
+
+    def __init__(self, min_tile_w: int = 1280, min_tile_h: int = 720, auto_mount: int = 0):
+        self._lock = threading.RLock()
+        self.min_tile_w = min_tile_w
+        self.min_tile_h = min_tile_h
+        self.slots: list[TileSlot] = []
+        if auto_mount > 0:
+            ensure_virtual_monitors(auto_mount)
+        self.refresh()
+
+    def refresh(self) -> list[TileSlot]:
+        with self._lock:
+            existing_assignments = {s.slot_id: s.assigned_pod for s in self.slots}
+            virtuals = [d for d in list_active_displays() if d["is_virtual"] and not d["primary"]]
+            new_slots: list[TileSlot] = []
+            for m_idx, mon in enumerate(virtuals, start=1):
+                cols = max(1, mon["w"] // self.min_tile_w)
+                rows = max(1, mon["h"] // self.min_tile_h)
+                # Cap slicing to sensible 2x2 grid per monitor
+                cols = min(cols, 2)
+                rows = min(rows, 2)
+                tw = mon["w"] // cols
+                th = mon["h"] // rows
+                for r in range(rows):
+                    for c in range(cols):
+                        slot_id = f"M{m_idx}_T{r}{c}"
+                        new_slots.append(TileSlot(
+                            slot_id=slot_id,
+                            monitor_name=mon["name"],
+                            x=mon["x"] + c * tw,
+                            y=mon["y"] + r * th,
+                            w=tw,
+                            h=th,
+                            assigned_pod=existing_assignments.get(slot_id),
+                        ))
+            self.slots = new_slots
+            return list(self.slots)
+
+    def allocate(self, pod_id: str, preferred_slot: str | None = None) -> TileSlot:
+        with self._lock:
+            if not self.slots:
+                self.refresh()
+            # Reuse if already assigned to this pod
+            for s in self.slots:
+                if s.assigned_pod == pod_id:
+                    return s
+            if preferred_slot:
+                for s in self.slots:
+                    if s.slot_id == preferred_slot and s.assigned_pod is None:
+                        s.assigned_pod = pod_id
+                        return s
+            for s in self.slots:
+                if s.assigned_pod is None:
+                    s.assigned_pod = pod_id
+                    return s
+            raise RuntimeError(
+                f"No free Virtual Monitor / Tile slots available (total={len(self.slots)}). "
+                "Mount more virtual monitors or destroy idle Pods."
+            )
+
+    def release(self, pod_id: str):
+        with self._lock:
+            for s in self.slots:
+                if s.assigned_pod == pod_id:
+                    s.assigned_pod = None
+
+    def status(self) -> list[dict]:
+        with self._lock:
+            return [s.to_dict() for s in self.slots]
