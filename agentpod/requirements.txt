@@ -1,0 +1,3 @@
+# Python 3.10+ (64-bit, Windows) dependencies for AgentPod Control Plane & MCP
+Pillow>=10.0.0
+websockets>=12.0

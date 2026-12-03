@@ -15,6 +15,7 @@ import urllib.parse
 import urllib.request
 
 from .auth import extract_port_from_url, load_token
+from .doctor import format_report, run_doctor
 from .server import run_server
 
 DEFAULT_URL = os.environ.get("AGENTPOD_URL", "http://127.0.0.1:48380")
@@ -47,6 +48,9 @@ def main():
     p_d.add_argument("--host", default="127.0.0.1")
     p_d.add_argument("--port", type=int, default=48380)
     p_d.add_argument("--mount", type=int, default=0)
+
+    p_doc = sub.add_parser("doctor", help="Diagnose all 4 layers of the AgentPod environment")
+    p_doc.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON")
 
     sub.add_parser("pool", help="Show available Sandboxie boxes and Virtual Monitor tile slots")
     p_m = sub.add_parser("mount", help="Mount exact count of virtual monitors (0..4)")
@@ -167,6 +171,15 @@ def main():
     args = ap.parse_args()
     if args.cmd == "daemon":
         run_server(args.host, args.port, args.mount)
+        return
+    if args.cmd == "doctor":
+        report = run_doctor(args.url)
+        if args.as_json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(format_report(report))
+        if not report["ok"]:
+            raise SystemExit(1)
         return
 
     base = args.url

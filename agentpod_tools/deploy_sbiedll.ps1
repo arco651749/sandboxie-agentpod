@@ -1,14 +1,22 @@
 param(
     [switch]$Restore,
     [string]$InstallDir = "C:\Program Files\Sandboxie-Plus",
-    [string]$BuiltDll = "D:\AntiGravity\sandboxie-plus\Sandboxie\Bin\x64\SbieRelease\SbieDll.dll",
-    [string]$BuiltDll32 = "D:\AntiGravity\sandboxie-plus\Sandboxie\Bin\Win32\SbieRelease\SbieDll.dll",
+    [string]$BuiltDll = "",
+    [string]$BuiltDll32 = "",
     [string]$IniPath = "C:\Windows\Sandboxie.ini",
     [string]$WorkRoot = "D:\AgentPod_Work",
     [int]$PodCount = 8
 )
 
 $ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not $BuiltDll) {
+    $BuiltDll = Join-Path $repoRoot "Sandboxie\Bin\x64\SbieRelease\SbieDll.dll"
+}
+if (-not $BuiltDll32) {
+    $BuiltDll32 = Join-Path $repoRoot "Sandboxie\Bin\Win32\SbieRelease\SbieDll.dll"
+}
 
 # Auto-elevate with UAC if not Administrator
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
