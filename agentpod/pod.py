@@ -200,6 +200,57 @@ class AgentPod:
             self.focus_window(hwnd)
         return res
 
+    def launch_vscode(
+        self,
+        workspace_path: str | None = None,
+        vscode_exe: str = r"D:\Users\arco0\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+        profile_name: str = "default",
+        wait_window_sec: float = 15.0,
+    ) -> dict:
+        """Launch isolated VS Code (Electron) with --no-sandbox required inside Sandboxie."""
+        x, y, w, h = self.slot.rect()
+        args = [
+            "--no-sandbox",
+            "--disable-gpu-sandbox",
+            "--user-data-dir", rf"C:\agentpod_vsc_{self.box_name}_{profile_name}",
+            "--extensions-dir", rf"C:\agentpod_vsc_ext_{self.box_name}_{profile_name}",
+            "--new-window",
+            "--disable-workspace-trust",
+            "--skip-welcome",
+            "--force-renderer-accessibility",
+        ]
+        if workspace_path:
+            args.append(workspace_path)
+        res = self.launch(vscode_exe, args=args, wait_window_sec=wait_window_sec)
+        if res.get("new_window"):
+            hwnd = res["new_window"]["hwnd_int"]
+            user32.SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE)
+            time.sleep(0.25)
+            self.focus_window(hwnd)
+        return res
+
+    def launch_firefox(
+        self,
+        url: str = "about:blank",
+        firefox_exe: str = r"C:\Program Files\Mozilla Firefox\firefox.exe",
+        profile_name: str = "default",
+        wait_window_sec: float = 12.0,
+    ) -> dict:
+        """Launch isolated Firefox with dedicated profile and -no-remote."""
+        x, y, w, h = self.slot.rect()
+        args = [
+            "-no-remote",
+            "-profile", rf"C:\agentpod_ff_{self.box_name}_{profile_name}",
+            url,
+        ]
+        res = self.launch(firefox_exe, args=args, wait_window_sec=wait_window_sec)
+        if res.get("new_window"):
+            hwnd = res["new_window"]["hwnd_int"]
+            user32.SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE)
+            time.sleep(0.25)
+            self.focus_window(hwnd)
+        return res
+
     def _maybe_hide_taskbar(self, hwnd: int):
         if hwnd not in self._hidden_hwnds:
             if hide_window_from_taskbar(hwnd):

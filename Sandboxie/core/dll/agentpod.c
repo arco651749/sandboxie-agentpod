@@ -1027,12 +1027,21 @@ _FX HANDLE AgentPod_SetClipboardData(UINT uFormat, HANDLE hMem)
 {
     SIZE_T sz;
     void *ptr;
+    BOOLEAN isTextFmt;
 
     if (!AgentPod_IsVirtualClipEnabled())
         return __sys_SetClipboardData(uFormat, hMem);
 
-    if (!hMem)
+    isTextFmt = (uFormat == CF_UNICODETEXT || uFormat == CF_TEXT || uFormat == CF_OEMTEXT);
+
+    /* OLE / Firefox Delayed Rendering: hMem == NULL means app expects WM_RENDERFORMAT */
+    if (!hMem) {
+        if (isTextFmt && g_AgentPod_ClipOpenHwnd && __sys_SendMessageW) {
+            /* Mark pending format; ask owner to render immediately if possible */
+            __sys_SendMessageW(g_AgentPod_ClipOpenHwnd, WM_RENDERFORMAT, (WPARAM)uFormat, 0);
+        }
         return NULL;
+    }
 
     sz = GlobalSize(hMem);
     if (sz == 0)
@@ -1045,10 +1054,19 @@ _FX HANDLE AgentPod_SetClipboardData(UINT uFormat, HANDLE hMem)
         return NULL;
 
     AgentPod_ClipLock();
-    /* Prefer keeping CF_UNICODETEXT if an app sets multiple formats in sequence */
-    if (g_AgentPod_Shm->clip_format != CF_UNICODETEXT ||
-        uFormat == CF_UNICODETEXT ||
-        g_AgentPod_Shm->clip_size == 0) {
+    /* Only let text formats write into the Pod clipboard slot if it already holds text,
+     * preventing OlePrivateData / DataObject binary blobs from clobbering text! */
+    if (isTextFmt) {
+        if (g_AgentPod_Shm->clip_format != CF_UNICODETEXT ||
+            uFormat == CF_UNICODETEXT ||
+            g_AgentPod_Shm->clip_size == 0) {
+            memcpy(g_AgentPod_Shm->clip_data, ptr, sz);
+            g_AgentPod_Shm->clip_format     = uFormat;
+            g_AgentPod_Shm->clip_size       = (ULONG)sz;
+            g_AgentPod_Shm->clip_owner_hwnd = (ULONG64)(ULONG_PTR)g_AgentPod_ClipOpenHwnd;
+            InterlockedIncrement((volatile LONG *)&g_AgentPod_Shm->clip_seq);
+        }
+    } else if (g_AgentPod_Shm->clip_size == 0 && (uFormat == CF_DIB || uFormat == CF_DIBV5)) {
         memcpy(g_AgentPod_Shm->clip_data, ptr, sz);
         g_AgentPod_Shm->clip_format     = uFormat;
         g_AgentPod_Shm->clip_size       = (ULONG)sz;

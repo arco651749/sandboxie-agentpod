@@ -430,12 +430,15 @@ class PodSharedMemory:
     def get_clipboard_text(self) -> str:
         assert self.shm is not None
         size = int(self.shm.clip_size)
+        fmt = int(self.shm.clip_format)
         if size <= 0 or size > AGENTPOD_CLIP_MAX_BYTES:
             return ""
         raw = bytes(self.shm.clip_data[:size])
-        if self.shm.clip_format == CF_UNICODETEXT:
+        if fmt == CF_UNICODETEXT:
             return raw.decode("utf-16-le", errors="ignore").rstrip("\x00")
-        return raw.decode("mbcs", errors="ignore").rstrip("\x00")
+        if fmt in (CF_TEXT, 7):  # 7 = CF_OEMTEXT
+            return raw.decode("mbcs", errors="ignore").rstrip("\x00")
+        return ""
 
     def set_clipboard_text(self, text: str):
         assert self.shm is not None

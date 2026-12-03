@@ -131,6 +131,51 @@ _user32.EnumDisplayDevicesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes
 _user32.EnumDisplayDevicesW.restype = wintypes.BOOL
 _user32.EnumDisplaySettingsW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(DEVMODEW)]
 _user32.EnumDisplaySettingsW.restype = wintypes.BOOL
+_user32.ChangeDisplaySettingsExW.argtypes = [
+    wintypes.LPCWSTR, ctypes.POINTER(DEVMODEW), wintypes.HWND, wintypes.DWORD, ctypes.c_void_p
+]
+_user32.ChangeDisplaySettingsExW.restype = wintypes.LONG
+
+CDS_UPDATEREGISTRY = 0x00000001
+CDS_GLOBAL = 0x00000008
+CDS_NORESET = 0x10000000
+DM_POSITION = 0x00000020
+
+
+def arrange_virtual_monitors_diagonal(overlap_px: int = 80) -> list[dict]:
+    """
+    Place virtual monitors diagonally above-right of the primary display
+    (x = primary.w, y = -first_h + overlap_px) so windows dragged/maximized on the
+    primary display never spill over into AgentPod virtual monitors.
+    """
+    displays = list_active_displays()
+    primary = next((d for d in displays if d["primary"]), None)
+    virtuals = [d for d in displays if d["is_virtual"] and not d["primary"]]
+    if not primary or not virtuals:
+        return displays
+
+    cur_x = primary["x"] + primary["w"]
+    base_y = -virtuals[0]["h"] + overlap_px
+    changed = False
+
+    for vd in virtuals:
+        dm = DEVMODEW()
+        dm.dmSize = ctypes.sizeof(DEVMODEW)
+        if not _user32.EnumDisplaySettingsW(vd["name"], ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
+            continue
+        dm.dmFields = DM_POSITION
+        dm.dmPosition.x = cur_x
+        dm.dmPosition.y = base_y
+        if _user32.ChangeDisplaySettingsExW(
+            vd["name"], ctypes.byref(dm), None, CDS_UPDATEREGISTRY | CDS_GLOBAL | CDS_NORESET, None
+        ) == 0:
+            changed = True
+        cur_x += vd["w"]
+
+    if changed:
+        _user32.ChangeDisplaySettingsExW(None, None, None, 0, None)
+        time.sleep(0.5)
+    return list_active_displays()
 
 
 @dataclass
