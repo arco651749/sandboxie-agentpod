@@ -344,6 +344,22 @@ class DisplayPool:
                 if s.assigned_pod is None:
                     s.assigned_pod = pod_id
                     return s
+
+            # No free slots (e.g. fresh Windows reboot with 0 virtual monitors, or all current slots busy):
+            # auto-mount one additional usbmmidd virtual display (up to 4) and arrange diagonally!
+            try:
+                cur_virtuals = [d for d in list_active_displays() if d["is_virtual"] and not d["primary"]]
+                if len(cur_virtuals) < 4:
+                    ensure_virtual_monitors(len(cur_virtuals) + 1)
+                    arrange_virtual_monitors_diagonal()
+                    self.refresh()
+                    for s in self.slots:
+                        if s.assigned_pod is None:
+                            s.assigned_pod = pod_id
+                            return s
+            except Exception as e:
+                print(f"[AgentPod DisplayPool] Auto-mount virtual monitor skipped/failed: {e}")
+
             raise RuntimeError(
                 f"No free Virtual Monitor / Tile slots available (total={len(self.slots)}). "
                 "Mount more virtual monitors or destroy idle Pods."

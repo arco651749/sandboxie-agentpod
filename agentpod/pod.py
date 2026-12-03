@@ -706,7 +706,7 @@ class AgentPod:
         with self._lock:
             self._check_actor(source)
             attach_input_desktop()
-            target = self._target_for_keys(hwnd)
+            target = self._target_for_keys(hwnd, prefer_root_for_chrome=True)
             self.shm_plane.set_clipboard_text(text)
             time.sleep(0.02)
             self.hotkey("ctrl+v", hwnd=target, source=source)

@@ -17,6 +17,7 @@
   const singleView = document.getElementById('singleView');
   const wallView = document.getElementById('wallView');
   const canvasStage = document.getElementById('canvasStage');
+  const imeSink = document.getElementById('imeSink');
   const streamCanvas = document.getElementById('streamCanvas');
   const streamCtx = streamCanvas.getContext('2d');
   const annotCanvas = document.getElementById('annotationCanvas');
@@ -44,9 +45,10 @@
   // HTTP fallback polling state (used only while WS is disconnected)
   let fallbackInFlight = false;
 
-  // Pointer tracking
+  // Pointer & IME tracking
   let pointerDownBtn = null;
   let lastMoveSentAt = 0;
+  let imeComposing = false;
 
   async function sidecarPost(path, payload) {
     if (window.sidecar?.fetch) {
@@ -343,7 +345,8 @@
   streamCanvas.addEventListener('pointerdown', (ev) => {
     if (annotator.isAnnotating() || !selectedPodId) return;
     ev.preventDefault();
-    canvasStage.focus();
+    if (imeSink) imeSink.focus({ preventScroll: true });
+    else canvasStage.focus();
     streamCanvas.setPointerCapture(ev.pointerId);
     const { u, v } = eventToUV(ev);
     const btn = buttonName(ev.button);
@@ -404,14 +407,32 @@
     ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', ' ': 'space',
   };
 
-  canvasStage.addEventListener('keydown', (ev) => {
+  function sendTextToPod(text) {
+    if (!text || !selectedPodId) return;
+    const isAsciiSingle = text.length === 1 && text.charCodeAt(0) < 128;
+    if (isAsciiSingle) {
+      if (!wsSend({ action: 'type', pod_id: selectedPodId, text, source: 'human' })) {
+        daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/type`, { text, source: 'human' })
+          .then(pullFallbackFrame);
+      }
+    } else {
+      if (!wsSend({ action: 'paste', pod_id: selectedPodId, text, source: 'human' })) {
+        daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/paste`, { text, source: 'human' })
+          .then(pullFallbackFrame);
+      }
+    }
+  }
+
+  function handleCanvasKeydown(ev) {
     if (annotator.isAnnotating() || !selectedPodId) return;
     if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === 'a') return;
+    // Allow OS Chinese/CJK IME (Bopomofo/Pinyin/Cangjie) to compose freely!
+    if (ev.isComposing || imeComposing || ev.key === 'Process' || ev.keyCode === 229) return;
     if (['Control', 'Shift', 'Alt', 'Meta'].includes(ev.key)) return;
-    ev.preventDefault();
 
     const mapped = SPECIAL_KEY_MAP[ev.key] || (/^F([1-9]|1[0-2])$/.test(ev.key) ? ev.key.toLowerCase() : null);
     if (ev.ctrlKey || ev.altKey || mapped) {
+      ev.preventDefault();
       const parts = [];
       if (ev.ctrlKey) parts.push('ctrl');
       if (ev.altKey) parts.push('alt');
@@ -423,12 +444,36 @@
           .then(pullFallbackFrame);
       }
     } else if (ev.key.length === 1) {
-      if (!wsSend({ action: 'type', pod_id: selectedPodId, text: ev.key, source: 'human' })) {
-        daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/type`, { text: ev.key, source: 'human' })
-          .then(pullFallbackFrame);
+      // Let non-ASCII / IME pass to input/composition; handle pure ASCII directly for minimal latency
+      if (ev.key.charCodeAt(0) < 128) {
+        ev.preventDefault();
+        sendTextToPod(ev.key);
       }
     }
-  });
+  }
+
+  const keyTarget = imeSink || canvasStage;
+  keyTarget.addEventListener('keydown', handleCanvasKeydown);
+
+  if (imeSink) {
+    imeSink.addEventListener('compositionstart', () => {
+      imeComposing = true;
+    });
+    imeSink.addEventListener('compositionend', (ev) => {
+      imeComposing = false;
+      const committed = ev.data || imeSink.value;
+      imeSink.value = '';
+      if (committed) sendTextToPod(committed);
+    });
+    imeSink.addEventListener('input', () => {
+      if (imeComposing) return;
+      const val = imeSink.value;
+      if (val) {
+        imeSink.value = '';
+        sendTextToPod(val);
+      }
+    });
+  }
 
   // --- Toolbar & Quick Controls ---
   podSelect.addEventListener('change', () => {
