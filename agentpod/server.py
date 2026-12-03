@@ -14,6 +14,7 @@ import signal
 import urllib.parse
 
 from .manager import PodManager
+from .ws_stream import WebSocketStreamServer
 
 DASHBOARD_HTML = """<!doctype html>
 <html lang="zh-Hant">
@@ -103,7 +104,7 @@ setInterval(() => { if (document.getElementById('auto-refresh').checked) refresh
 """
 
 
-def make_handler(manager: PodManager):
+def make_handler(manager: PodManager, ws_port: int = 48381, dxgi_available: bool = False):
     class AgentPodHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -149,7 +150,12 @@ def make_handler(manager: PodManager):
                     self._send_bytes(DASHBOARD_HTML.encode("utf-8"), "text/html; charset=utf-8")
                     return
                 if parts == ["health"]:
-                    self._send_json({"ok": True, "service": "agentpod"})
+                    self._send_json({
+                        "ok": True,
+                        "service": "agentpod",
+                        "ws_port": ws_port,
+                        "dxgi": dxgi_available,
+                    })
                     return
                 if parts == ["pool"]:
                     self._send_json(manager.pool_status())
@@ -377,12 +383,16 @@ def make_handler(manager: PodManager):
     return AgentPodHandler
 
 
-def run_server(host: str = "127.0.0.1", port: int = 48380, auto_mount: int = 0, min_tile_w: int = 1280, min_tile_h: int = 720):
+def run_server(host: str = "127.0.0.1", port: int = 48380, auto_mount: int = 0, min_tile_w: int = 1280, min_tile_h: int = 720, ws_port: int = 0):
     manager = PodManager(min_tile_w=min_tile_w, min_tile_h=min_tile_h, auto_mount_monitors=auto_mount)
-    httpd = ThreadingHTTPServer((host, port), make_handler(manager))
+    actual_ws_port = ws_port if ws_port > 0 else (port + 1)
+    ws_server = WebSocketStreamServer(manager, host=host, port=actual_ws_port)
+    ws_server.start()
+    httpd = ThreadingHTTPServer((host, port), make_handler(manager, ws_port=actual_ws_port, dxgi_available=ws_server.dxgi.available))
 
     def _shutdown(_sig, _frame):
         print("\n[AgentPod] Shutting down and terminating active Pods...")
+        ws_server.stop()
         manager.destroy_all(clean_files=False)
         raise SystemExit(0)
 

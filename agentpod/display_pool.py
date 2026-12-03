@@ -329,8 +329,8 @@ class DisplayPool:
 
     def allocate(self, pod_id: str, preferred_slot: str | None = None) -> TileSlot:
         with self._lock:
-            if not self.slots:
-                self.refresh()
+            # Always sync live monitor coordinates (e.g., if Windows or Desktop Cockpit moved a virtual monitor)
+            self.refresh()
             # Reuse if already assigned to this pod
             for s in self.slots:
                 if s.assigned_pod == pod_id:

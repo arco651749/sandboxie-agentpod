@@ -114,6 +114,8 @@ class AgentPod:
         self._uia_refs: dict[str, dict] = {}
         self._hidden_hwnds: set[int] = set()
         self._drag_target_hwnd: int = 0
+        self._win_cache: list[dict] = []
+        self._win_cache_ts: float = 0.0
         self.human_locked: bool = False
         self.last_human_input_ts: float = 0.0
         self.work_dir = os.path.join(DEFAULT_WORK_ROOT, box_name)
@@ -327,6 +329,8 @@ class AgentPod:
             if self.hide_taskbar:
                 for w in results:
                     self._maybe_hide_taskbar(w["hwnd_int"])
+            self._win_cache = results
+            self._win_cache_ts = time.time()
             return results
 
     def _resolve_hwnd(self, hwnd: int | str | None = None) -> int:
@@ -348,6 +352,10 @@ class AgentPod:
             root = self._resolve_hwnd(hwnd)
             target_focus = focus_child if (focus_child and user32.IsWindow(focus_child)) else root
             prev_fg = int(self.shm.fg_hwnd)
+            prev_focus = int(self.shm.focus_hwnd)
+
+            if prev_fg == root and prev_focus == target_focus:
+                return {"ok": True, "hwnd": hex(root), "focus_hwnd": hex(target_focus), "cached": True}
 
             self.shm.fg_hwnd = root
             self.shm.active_hwnd = root
@@ -399,11 +407,12 @@ class AgentPod:
         if explicit_hwnd and user32.IsWindow(explicit_hwnd):
             root = explicit_hwnd
         else:
-            # EnumWindows returns top-to-bottom Z-order; pick topmost window in this Pod containing (sx, sy)
+            # Fast path for 60Hz mouse move/hover: reuse cached Pod window list for 150ms
+            wins = self._win_cache if (self._win_cache and (time.time() - self._win_cache_ts) < 0.15) else self.list_windows()
             root = 0
-            for w in self.list_windows():
+            for w in wins:
                 l, t, r, b = w["rect"]
-                if l <= sx < r and t <= sy < b:
+                if l <= sx < r and t <= sy < b and user32.IsWindow(w["hwnd_int"]):
                     root = w["hwnd_int"]
                     break
             if not root:
@@ -773,57 +782,60 @@ class AgentPod:
         as_base64: bool = False,
         fmt: str = "PNG",
     ) -> dict:
-        """On-demand GDI capture of this Pod's assigned Virtual Monitor / Tile (or specific HWND)."""
-        with self._lock:
-            attach_input_desktop()
-            if hwnd is not None:
+        """Lock-free on-demand GDI capture of this Pod's Virtual Monitor / Tile (never blocks mouse/keyboard input)."""
+        attach_input_desktop()
+        if hwnd is not None:
+            with self._lock:
                 h = self._resolve_hwnd(hwnd)
-                rc = RECT()
-                user32.GetWindowRect(h, ctypes.byref(rc))
-                x, y, w, h_px = rc.left, rc.top, max(1, rc.right - rc.left), max(1, rc.bottom - rc.top)
-            else:
-                x, y, w, h_px = self.slot.rect()
+            rc = RECT()
+            user32.GetWindowRect(h, ctypes.byref(rc))
+            x, y, w, h_px = rc.left, rc.top, max(1, rc.right - rc.left), max(1, rc.bottom - rc.top)
+        else:
+            x, y, w, h_px = self.slot.rect()
 
-            hdc_screen = user32.GetDC(None)
-            hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
-            hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, w, h_px)
-            old = gdi32.SelectObject(hdc_mem, hbmp)
-            try:
-                if not gdi32.BitBlt(hdc_mem, 0, 0, w, h_px, hdc_screen, x, y, SRCCOPY | CAPTUREBLT):
-                    raise RuntimeError("BitBlt failed")
-                bmi = BITMAPINFO()
-                bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-                bmi.bmiHeader.biWidth = w
-                bmi.bmiHeader.biHeight = -h_px
-                bmi.bmiHeader.biPlanes = 1
-                bmi.bmiHeader.biBitCount = 32
-                bmi.bmiHeader.biCompression = BI_RGB
-                buf = ctypes.create_string_buffer(w * h_px * 4)
-                if gdi32.GetDIBits(hdc_mem, hbmp, 0, h_px, buf, ctypes.byref(bmi), DIB_RGB_COLORS) == 0:
-                    raise RuntimeError("GetDIBits failed")
-                img = Image.frombuffer("RGB", (w, h_px), buf, "raw", "BGRX", 0, 1)
-            finally:
-                gdi32.SelectObject(hdc_mem, old)
-                gdi32.DeleteObject(hbmp)
-                gdi32.DeleteDC(hdc_mem)
-                user32.ReleaseDC(None, hdc_screen)
+        hdc_screen = user32.GetDC(None)
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+        hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, w, h_px)
+        old = gdi32.SelectObject(hdc_mem, hbmp)
+        try:
+            # Plain SRCCOPY avoids DWM layered-window pipeline flush (CAPTUREBLT causes ~1.7x lag & host stutter)
+            if not gdi32.BitBlt(hdc_mem, 0, 0, w, h_px, hdc_screen, x, y, SRCCOPY):
+                raise RuntimeError("BitBlt failed")
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = w
+            bmi.bmiHeader.biHeight = -h_px
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = BI_RGB
+            buf = ctypes.create_string_buffer(w * h_px * 4)
+            if gdi32.GetDIBits(hdc_mem, hbmp, 0, h_px, buf, ctypes.byref(bmi), DIB_RGB_COLORS) == 0:
+                raise RuntimeError("GetDIBits failed")
+            img = Image.frombuffer("RGB", (w, h_px), buf, "raw", "BGRX", 0, 1)
+        finally:
+            gdi32.SelectObject(hdc_mem, old)
+            gdi32.DeleteObject(hbmp)
+            gdi32.DeleteDC(hdc_mem)
+            user32.ReleaseDC(None, hdc_screen)
 
-            if max_width > 0 and img.width > max_width:
-                nh = max(1, int(img.height * (max_width / img.width)))
-                img = img.resize((max_width, nh), Image.Resampling.LANCZOS)
+        fmt_up = fmt.upper()
+        if max_width > 0 and img.width > max_width:
+            nh = max(1, int(img.height * (max_width / img.width)))
+            resample = Image.Resampling.BILINEAR if fmt_up == "JPEG" else Image.Resampling.LANCZOS
+            img = img.resize((max_width, nh), resample)
 
-            res: dict = {"ok": True, "width": img.width, "height": img.height, "rect": [x, y, w, h_px]}
-            if out_path:
-                os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-                img.save(out_path, format=fmt)
-                res["path"] = out_path
-            if as_base64 or not out_path:
-                bio = io.BytesIO()
-                save_kwargs = {"quality": 80} if fmt.upper() == "JPEG" else {}
-                img.save(bio, format=fmt, **save_kwargs)
-                res["mime"] = "image/jpeg" if fmt.upper() == "JPEG" else "image/png"
-                res["base64"] = base64.b64encode(bio.getvalue()).decode("ascii")
-            return res
+        res: dict = {"ok": True, "width": img.width, "height": img.height, "rect": [x, y, w, h_px]}
+        if out_path:
+            os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+            img.save(out_path, format=fmt_up)
+            res["path"] = out_path
+        if as_base64 or not out_path:
+            bio = io.BytesIO()
+            save_kwargs = {"quality": 75} if fmt_up == "JPEG" else {}
+            img.save(bio, format=fmt_up, **save_kwargs)
+            res["mime"] = "image/jpeg" if fmt_up == "JPEG" else "image/png"
+            res["base64"] = base64.b64encode(bio.getvalue()).decode("ascii")
+        return res
 
     def uia_snapshot(
         self,
