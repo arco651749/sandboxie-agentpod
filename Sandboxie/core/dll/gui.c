@@ -2060,14 +2060,11 @@ _FX BOOL Gui_SetWindowPos(
         return FALSE;
     }
 
-    if (AgentPod_IsEnabled())
-        AgentPod_AdjustSetWindowPos(hWnd, &hWndInsertAfter, &x, &y, &w, &h, &flags);
-
     //
     // use SbieSvc GUI Proxy if hWnd is accessible but outside the sandbox
     //
 	
-    if (Gui_DontAllowCoverTaskbar) {
+    if (Gui_DontAllowCoverTaskbar && !AgentPod_IsConfineMonitorEnabled()) {
 
         if (hWndInsertAfter == HWND_TOPMOST || hWndInsertAfter == HWND_TOP)
             hWndInsertAfter = HWND_DESKTOP;
@@ -2098,6 +2095,9 @@ _FX BOOL Gui_SetWindowPos(
 				x = x2 + 2;
         }
     }
+
+    if (AgentPod_IsEnabled())
+        AgentPod_AdjustSetWindowPos(hWnd, &hWndInsertAfter, &x, &y, &w, &h, &flags);
 	
     if (Gui_UseProxyService && !Gui_IsSameBox(hWnd, NULL, NULL)) {
 

@@ -1,13 +1,15 @@
 """
-Low-level Win32 bindings, AGENTPOD_SHM ABI layout (matching Sandboxie/core/dll/agentpod_shm.h),
-keyboard VK parsing, desktop attachment, and taskbar hiding helpers.
+Low-level Win32 bindings, ABI v2 AGENTPOD_CFG / AGENTPOD_STATE layout
+(matching Sandboxie/core/dll/agentpod_shm.h), keyboard VK parsing,
+desktop attachment, and taskbar hiding helpers.
 """
 import ctypes
 from ctypes import wintypes
 import threading
 
 AGENTPOD_SHM_MAGIC          = 0x444F5041  # 'APOD'
-AGENTPOD_SHM_VERSION        = 1
+AGENTPOD_SHM_INIT_MAGIC     = 0x54494E49  # 'INIT'
+AGENTPOD_SHM_VERSION        = 2
 AGENTPOD_FLAG_ENABLED       = 0x00000001
 AGENTPOD_FLAG_CONFINE_MON   = 0x00000002
 AGENTPOD_FLAG_VIRTUAL_INPUT = 0x00000004
@@ -15,8 +17,23 @@ AGENTPOD_FLAG_VIRTUAL_CLIP  = 0x00000008
 AGENTPOD_FLAG_HIDE_TASKBAR  = 0x00000010
 AGENTPOD_CLIP_MAX_BYTES     = 1024 * 1024
 AGENTPOD_SHM_PREFIX         = "Local\\SbieAgentPod_"
+AGENTPOD_CFG_SUFFIX         = "_Cfg"
+AGENTPOD_STATE_SUFFIX       = "_State"
+AGENTPOD_CLIPMTX_SUFFIX     = "_ClipMtx"
+
+# Least-privilege SDDLs using Windows Vista+ OWNER RIGHTS (OW = S-1-3-4) override:
+# The Host Daemon receives full RW access on the initial handle returned by CreateFileMappingW/CreateMutexW,
+# while explicit OW ACEs strip implicit WRITE_DAC / write privileges from any subsequent Open*() call
+# made by same-user Medium-IL sandboxed processes!
+# _Cfg: Strictly READ-ONLY for OW & WD (sandbox gets ERROR_ACCESS_DENIED=5 on FILE_MAP_WRITE or WRITE_DAC)
+SDDL_CFG_RO   = "D:(A;;GR;;;OW)(A;;GR;;;WD)(A;;GA;;;SY)S:(ML;;NW;;;LW)"
+# _State: Strictly RW only for OW & WD (sandbox gets ERROR_ACCESS_DENIED=5 on FILE_MAP_ALL_ACCESS / WRITE_DAC)
+SDDL_STATE_RW = "D:(A;;GRGW;;;OW)(A;;GRGW;;;WD)(A;;GA;;;SY)S:(ML;;NW;;;LW)"
+# _ClipMtx: Strictly SYNCHRONIZE | MUTEX_MODIFY_STATE (0x00100001) for OW & WD
+SDDL_CLIP_MTX = "D:(A;;0x00100001;;;OW)(A;;0x00100001;;;WD)(A;;GA;;;SY)S:(ML;;NW;;;LW)"
 
 CF_TEXT        = 1
+CF_OEMTEXT     = 7
 CF_UNICODETEXT = 13
 
 # Win32 window messages
@@ -109,6 +126,8 @@ SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
 HWND_TOP = 0
+WAIT_OBJECT_0 = 0x00000000
+WAIT_ABANDONED = 0x00000080
 
 
 class SECURITY_ATTRIBUTES(ctypes.Structure):
@@ -132,18 +151,29 @@ class RECT(ctypes.Structure):
     ]
 
 
-class AGENTPOD_SHM(ctypes.Structure):
+class AGENTPOD_CFG(ctypes.Structure):
     _pack_ = 8
     _fields_ = [
         ("magic", wintypes.ULONG),
         ("version", wintypes.ULONG),
         ("flags", wintypes.ULONG),
-        ("seq", wintypes.ULONG),
-
+        ("cfg_seq", wintypes.ULONG),
         ("mon_left", wintypes.LONG),
         ("mon_top", wintypes.LONG),
         ("mon_right", wintypes.LONG),
         ("mon_bottom", wintypes.LONG),
+        ("_reserved0", wintypes.ULONG),
+        ("_reserved1", wintypes.ULONG),
+    ]
+
+
+class AGENTPOD_STATE(ctypes.Structure):
+    _pack_ = 8
+    _fields_ = [
+        ("magic", wintypes.ULONG),
+        ("version", wintypes.ULONG),
+        ("seq", wintypes.ULONG),
+        ("clip_rect_seq", wintypes.ULONG),
 
         ("cursor_x", wintypes.LONG),
         ("cursor_y", wintypes.LONG),
@@ -154,6 +184,7 @@ class AGENTPOD_SHM(ctypes.Structure):
         ("clip_top", wintypes.LONG),
         ("clip_right", wintypes.LONG),
         ("clip_bottom", wintypes.LONG),
+        ("_reserved0", wintypes.ULONG),
 
         ("fg_hwnd", ctypes.c_uint64),
         ("active_hwnd", ctypes.c_uint64),
@@ -170,6 +201,23 @@ class AGENTPOD_SHM(ctypes.Structure):
         ("clip_size", wintypes.ULONG),
         ("clip_data", ctypes.c_ubyte * AGENTPOD_CLIP_MAX_BYTES),
     ]
+
+
+# Compile/import-time ABI layout verification matching C_ASSERT in agentpod_shm.h
+assert ctypes.sizeof(AGENTPOD_CFG) == 40, f"AGENTPOD_CFG size mismatch: {ctypes.sizeof(AGENTPOD_CFG)}"
+assert AGENTPOD_CFG.mon_left.offset == 16
+assert AGENTPOD_CFG._reserved0.offset == 32
+assert AGENTPOD_STATE._reserved0.offset == 52
+assert AGENTPOD_STATE.fg_hwnd.offset == 56
+assert AGENTPOD_STATE.key_state.offset == 88
+assert AGENTPOD_STATE.key_pressed_since.offset == 344
+assert AGENTPOD_STATE.clip_lock.offset == 600
+assert AGENTPOD_STATE.clip_owner_hwnd.offset == 608
+assert AGENTPOD_STATE.clip_data.offset == 624
+assert ctypes.sizeof(AGENTPOD_STATE) == 624 + AGENTPOD_CLIP_MAX_BYTES
+
+# Backwards-compat alias for callers inspecting the state struct type
+AGENTPOD_SHM = AGENTPOD_STATE
 
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -194,6 +242,12 @@ kernel32.MapViewOfFile.restype = ctypes.c_void_p
 kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+kernel32.CreateMutexW.argtypes = [ctypes.POINTER(SECURITY_ATTRIBUTES), wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+kernel32.ReleaseMutex.restype = wintypes.BOOL
 
 user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 user32.OpenInputDesktop.restype = wintypes.HANDLE
@@ -336,125 +390,230 @@ def hide_window_from_taskbar(hwnd: int) -> bool:
             return False
 
 
+def _create_sa(sddl: str) -> tuple[SECURITY_ATTRIBUTES, wintypes.LPVOID]:
+    p_sd = wintypes.LPVOID()
+    ok = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, SDDL_REVISION_1, ctypes.byref(p_sd), None
+    )
+    if not ok:
+        raise ctypes.WinError(ctypes.get_last_error())
+    sa = SECURITY_ATTRIBUTES()
+    sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
+    sa.lpSecurityDescriptor = p_sd
+    sa.bInheritHandle = False
+    return sa, p_sd
+
+
 class PodSharedMemory:
-    """Low-Integrity Shared Memory plane shared between Host Daemon and all processes in 1 Sandboxie Box."""
+    """
+    ABI v2 Split Shared Memory Plane between Host Daemon and 1 Sandboxie Box:
+      - _Cfg   : Host RW / Sandbox READ-ONLY (flags, monitor rect, Seqlock cfg_seq)
+      - _State : Host RW / Sandbox RW (no Everyone GA) (cursor, focus, VK states, clipboard)
+      - _ClipMtx: Cross-process Named Mutex serializing clipboard reads/writes safely
+    """
 
     def __init__(self, box_name: str, mon_rect: tuple[int, int, int, int] | None = None, hide_taskbar: bool = False):
         self.box_name = box_name
-        self.shm_name = f"{AGENTPOD_SHM_PREFIX}{box_name}"
-        self.hmap = None
-        self.view_addr = None
-        self.shm: AGENTPOD_SHM | None = None
+        self.cfg_name = f"{AGENTPOD_SHM_PREFIX}{box_name}{AGENTPOD_CFG_SUFFIX}"
+        self.state_name = f"{AGENTPOD_SHM_PREFIX}{box_name}{AGENTPOD_STATE_SUFFIX}"
+        self.clip_mtx_name = f"{AGENTPOD_SHM_PREFIX}{box_name}{AGENTPOD_CLIPMTX_SUFFIX}"
+        self.shm_name = self.state_name  # compat attribute
+
+        self.hmap_cfg = None
+        self.view_cfg = None
+        self.cfg: AGENTPOD_CFG | None = None
+
+        self.hmap_state = None
+        self.view_state = None
+        self.state: AGENTPOD_STATE | None = None
+        self.shm: AGENTPOD_STATE | None = None  # alias to self.state for callers in pod.py
+
+        self.h_clip_mtx = None
         self._open_or_create(mon_rect, hide_taskbar)
 
-    def _open_or_create(self, mon_rect, hide_taskbar: bool):
-        p_sd = wintypes.LPVOID()
-        ok = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            "D:(A;;GA;;;WD)S:(ML;;NW;;;LW)", SDDL_REVISION_1, ctypes.byref(p_sd), None
-        )
-        if not ok:
-            raise ctypes.WinError(ctypes.get_last_error())
-
-        sa = SECURITY_ATTRIBUTES()
-        sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
-        sa.lpSecurityDescriptor = p_sd
-        sa.bInheritHandle = False
-
-        hmap = kernel32.CreateFileMappingW(
-            INVALID_HANDLE_VALUE, ctypes.byref(sa), PAGE_READWRITE,
-            0, ctypes.sizeof(AGENTPOD_SHM), self.shm_name,
-        )
-        err = ctypes.get_last_error()
-        kernel32.LocalFree(p_sd)
+    def _create_mapping(self, name: str, size: int, sddl: str):
+        sa, p_sd = _create_sa(sddl)
+        try:
+            hmap = kernel32.CreateFileMappingW(
+                INVALID_HANDLE_VALUE, ctypes.byref(sa), PAGE_READWRITE, 0, size, name
+            )
+            err = ctypes.get_last_error()
+        finally:
+            kernel32.LocalFree(p_sd)
         if not hmap:
             raise ctypes.WinError(err)
-
-        addr = kernel32.MapViewOfFile(hmap, FILE_MAP_ALL_ACCESS, 0, 0, ctypes.sizeof(AGENTPOD_SHM))
+        addr = kernel32.MapViewOfFile(hmap, FILE_MAP_ALL_ACCESS, 0, 0, size)
         if not addr:
             err = ctypes.get_last_error()
             kernel32.CloseHandle(hmap)
             raise ctypes.WinError(err)
+        return hmap, addr
 
-        self.hmap = hmap
-        self.view_addr = addr
-        self.shm = AGENTPOD_SHM.from_address(addr)
-
-        if self.shm.magic != AGENTPOD_SHM_MAGIC:
-            ctypes.memset(addr, 0, ctypes.sizeof(AGENTPOD_SHM))
-            self.shm.magic = AGENTPOD_SHM_MAGIC
-            self.shm.version = AGENTPOD_SHM_VERSION
-            self.shm.flags = (
-                AGENTPOD_FLAG_ENABLED
-                | AGENTPOD_FLAG_CONFINE_MON
-                | AGENTPOD_FLAG_VIRTUAL_INPUT
-                | AGENTPOD_FLAG_VIRTUAL_CLIP
-                | (AGENTPOD_FLAG_HIDE_TASKBAR if hide_taskbar else 0)
+    def _open_or_create(self, mon_rect, hide_taskbar: bool):
+        try:
+            # 1. Control plane (_Cfg, sandbox read-only)
+            self.hmap_cfg, self.view_cfg = self._create_mapping(
+                self.cfg_name, ctypes.sizeof(AGENTPOD_CFG), SDDL_CFG_RO
             )
-            self.shm.clip_seq = 1
-            self.shm.seq = 1
+            self.cfg = AGENTPOD_CFG.from_address(self.view_cfg)
 
-        if mon_rect is not None:
-            self.set_monitor_rect(*mon_rect)
+            if self.cfg.magic != AGENTPOD_SHM_MAGIC or self.cfg.version != AGENTPOD_SHM_VERSION:
+                ctypes.memset(self.view_cfg, 0, ctypes.sizeof(AGENTPOD_CFG))
+                self.cfg.magic = AGENTPOD_SHM_INIT_MAGIC
+                self.cfg.version = AGENTPOD_SHM_VERSION
+                self.cfg.flags = (
+                    AGENTPOD_FLAG_ENABLED
+                    | AGENTPOD_FLAG_CONFINE_MON
+                    | AGENTPOD_FLAG_VIRTUAL_INPUT
+                    | AGENTPOD_FLAG_VIRTUAL_CLIP
+                    | (AGENTPOD_FLAG_HIDE_TASKBAR if hide_taskbar else 0)
+                )
+                self.cfg.cfg_seq = 2  # even = stable
+                if mon_rect is not None:
+                    x, y, w, h = mon_rect
+                    self.cfg.mon_left = x
+                    self.cfg.mon_top = y
+                    self.cfg.mon_right = x + w
+                    self.cfg.mon_bottom = y + h
+                # Publish MAGIC last after all control fields are ready
+                self.cfg.magic = AGENTPOD_SHM_MAGIC
+
+            # 2. Mutable state plane (_State, sandbox RW without Everyone GA)
+            self.hmap_state, self.view_state = self._create_mapping(
+                self.state_name, ctypes.sizeof(AGENTPOD_STATE), SDDL_STATE_RW
+            )
+            self.state = AGENTPOD_STATE.from_address(self.view_state)
+            self.shm = self.state
+
+            if self.state.magic != AGENTPOD_SHM_MAGIC or self.state.version != AGENTPOD_SHM_VERSION:
+                ctypes.memset(self.view_state, 0, ctypes.sizeof(AGENTPOD_STATE))
+                self.state.magic = AGENTPOD_SHM_INIT_MAGIC
+                self.state.version = AGENTPOD_SHM_VERSION
+                self.state.clip_seq = 1
+                self.state.seq = 1
+                self.state.clip_rect_seq = 2
+                self.state.magic = AGENTPOD_SHM_MAGIC
+
+            # 3. Cross-process clipboard Named Mutex
+            sa_m, p_sd_m = _create_sa(SDDL_CLIP_MTX)
+            try:
+                hmtx = kernel32.CreateMutexW(ctypes.byref(sa_m), False, self.clip_mtx_name)
+                err_m = ctypes.get_last_error()
+            finally:
+                kernel32.LocalFree(p_sd_m)
+            if not hmtx:
+                raise ctypes.WinError(err_m)
+            self.h_clip_mtx = hmtx
+
+            if mon_rect is not None:
+                self.set_monitor_rect(*mon_rect)
+        except Exception:
+            self.close()
+            raise
+
+    def _acquire_clip_lock(self, timeout_ms: int = 2000) -> bool:
+        if not self.h_clip_mtx:
+            return True
+        r = kernel32.WaitForSingleObject(self.h_clip_mtx, timeout_ms)
+        return r in (WAIT_OBJECT_0, WAIT_ABANDONED)
+
+    def _release_clip_lock(self):
+        if self.h_clip_mtx:
+            kernel32.ReleaseMutex(self.h_clip_mtx)
 
     def set_monitor_rect(self, x: int, y: int, w: int, h: int):
-        assert self.shm is not None
-        self.shm.mon_left = x
-        self.shm.mon_top = y
-        self.shm.mon_right = x + w
-        self.shm.mon_bottom = y + h
-        self.shm.cursor_x = x + w // 2
-        self.shm.cursor_y = y + h // 2
-        self.shm.last_msg_x = self.shm.cursor_x
-        self.shm.last_msg_y = self.shm.cursor_y
-        self.shm.seq += 1
+        assert self.cfg is not None and self.state is not None
+        # Seqlock write: odd -> write rect -> even
+        cur = int(self.cfg.cfg_seq)
+        if cur & 1:
+            cur += 1
+        self.cfg.cfg_seq = cur + 1
+        self.cfg.mon_left = x
+        self.cfg.mon_top = y
+        self.cfg.mon_right = x + w
+        self.cfg.mon_bottom = y + h
+        self.cfg.cfg_seq = cur + 2
+
+        cx = x + w // 2
+        cy = y + h // 2
+        self.state.cursor_x = cx
+        self.state.cursor_y = cy
+        self.state.last_msg_x = cx
+        self.state.last_msg_y = cy
+        self.state.seq += 1
 
     def get_monitor_rect(self) -> tuple[int, int, int, int]:
-        assert self.shm is not None
+        assert self.cfg is not None
         return (
-            int(self.shm.mon_left),
-            int(self.shm.mon_top),
-            int(self.shm.mon_right - self.shm.mon_left),
-            int(self.shm.mon_bottom - self.shm.mon_top),
+            int(self.cfg.mon_left),
+            int(self.cfg.mon_top),
+            int(self.cfg.mon_right - self.cfg.mon_left),
+            int(self.cfg.mon_bottom - self.cfg.mon_top),
         )
 
     def set_vk(self, vk: int, down: bool):
-        assert self.shm is not None
+        assert self.state is not None
         if 0 <= vk < 256:
             if down:
-                self.shm.key_state[vk] = 0x80
-                self.shm.key_pressed_since[vk] = 1
+                self.state.key_state[vk] = 0x80
+                self.state.key_pressed_since[vk] = 1
             else:
-                self.shm.key_state[vk] = 0x00
-            self.shm.seq += 1
+                self.state.key_state[vk] = 0x00
+            self.state.seq += 1
 
     def get_clipboard_text(self) -> str:
-        assert self.shm is not None
-        size = int(self.shm.clip_size)
-        fmt = int(self.shm.clip_format)
-        if size <= 0 or size > AGENTPOD_CLIP_MAX_BYTES:
+        assert self.state is not None
+        if not self._acquire_clip_lock():
             return ""
-        raw = bytes(self.shm.clip_data[:size])
+        try:
+            size = int(self.state.clip_size)
+            fmt = int(self.state.clip_format)
+            if size <= 0 or size > AGENTPOD_CLIP_MAX_BYTES:
+                return ""
+            raw = ctypes.string_at(ctypes.addressof(self.state.clip_data), size)
+        finally:
+            self._release_clip_lock()
+
         if fmt == CF_UNICODETEXT:
-            return raw.decode("utf-16-le", errors="ignore").rstrip("\x00")
-        if fmt in (CF_TEXT, 7):  # 7 = CF_OEMTEXT
-            return raw.decode("mbcs", errors="ignore").rstrip("\x00")
+            if len(raw) & 1:
+                raw = raw[:-1]
+            return raw.decode("utf-16-le", errors="ignore").split("\x00", 1)[0]
+        if fmt in (CF_TEXT, CF_OEMTEXT):
+            return raw.decode("mbcs", errors="ignore").split("\x00", 1)[0]
         return ""
 
     def set_clipboard_text(self, text: str):
-        assert self.shm is not None
+        assert self.state is not None
         data = (text + "\x00").encode("utf-16-le")
         if len(data) > AGENTPOD_CLIP_MAX_BYTES:
-            data = data[: AGENTPOD_CLIP_MAX_BYTES - 2] + b"\x00\x00"
-        ctypes.memmove(ctypes.addressof(self.shm.clip_data), data, len(data))
-        self.shm.clip_format = CF_UNICODETEXT
-        self.shm.clip_size = len(data)
-        self.shm.clip_seq += 1
+            max_even = (AGENTPOD_CLIP_MAX_BYTES - 2) & ~1
+            data = data[:max_even] + b"\x00\x00"
+        if not self._acquire_clip_lock():
+            raise TimeoutError("Timed out waiting for Pod clipboard mutex")
+        try:
+            ctypes.memmove(ctypes.addressof(self.state.clip_data), data, len(data))
+            self.state.clip_format = CF_UNICODETEXT
+            self.state.clip_size = len(data)
+            self.state.clip_seq += 1
+        finally:
+            self._release_clip_lock()
 
     def close(self):
-        if self.view_addr:
-            kernel32.UnmapViewOfFile(self.view_addr)
-            self.view_addr = None
+        if self.h_clip_mtx:
+            kernel32.CloseHandle(self.h_clip_mtx)
+            self.h_clip_mtx = None
+        if self.view_state:
+            kernel32.UnmapViewOfFile(self.view_state)
+            self.view_state = None
+            self.state = None
             self.shm = None
-        if self.hmap:
-            kernel32.CloseHandle(self.hmap)
-            self.hmap = None
+        if self.hmap_state:
+            kernel32.CloseHandle(self.hmap_state)
+            self.hmap_state = None
+        if self.view_cfg:
+            kernel32.UnmapViewOfFile(self.view_cfg)
+            self.view_cfg = None
+            self.cfg = None
+        if self.hmap_cfg:
+            kernel32.CloseHandle(self.hmap_cfg)
+            self.hmap_cfg = None

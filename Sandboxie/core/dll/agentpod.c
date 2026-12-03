@@ -1,30 +1,41 @@
 /*
- * AgentPod Core Module for Sandboxie-Plus (SbieDll.dll)
+ * AgentPod Core Module for Sandboxie-Plus (SbieDll.dll) - ABI v2 Hardened
  *
  * Provides per-sandbox:
- *   1. Virtual Monitor / Logical Tile Window Confinement
- *   2. Per-Pod Virtual Mouse, Keyboard, Focus & Capture State Machine (Shared Memory)
- *   3. Per-Pod Isolated Virtual Clipboard
+ *   1. Virtual Monitor / Logical Tile Window Confinement (read-only _Cfg plane)
+ *   2. Per-Pod Virtual Mouse, Keyboard, Focus & Capture State Machine (atomic _State plane)
+ *   3. Per-Pod Isolated Virtual Clipboard (Named Mutex, local-copy TOCTOU-free, clip_seq cache)
  *
  * Opt-in per sandbox via Sandboxie.ini:
  *   AgentPod=y
- *   AgentPodRect=3200,-1000,1280,720          (x,y,width,height - optional if Daemon sets SHM)
+ *   OpenClipboard=n
+ *   AgentPodRect=3200,-1000,1280,720          (optional fallback if Daemon is not running)
  *   AgentPodHideTaskbar=n                     (optional)
- *   OpenIpcPath=*\BaseNamedObjects*\SbieAgentPod_<BoxName>
+ *   OpenIpcPath=*\BaseNamedObjects*\SbieAgentPod_<BoxName>_Cfg
+ *   OpenIpcPath=*\BaseNamedObjects*\SbieAgentPod_<BoxName>_State
+ *   OpenIpcPath=*\BaseNamedObjects*\SbieAgentPod_<BoxName>_ClipMtx
  */
 
 #include "dll.h"
 #include "gui_p.h"
 #include "agentpod_shm.h"
+#include <intrin.h>
 
+/* Externs defined in gui.c (not all listed in gui_p.h) */
 extern P_SetWindowPos  __sys_SetWindowPos;
 extern P_GetWindowLong __sys_GetWindowLongW;
+extern P_ShowWindow    __sys_ShowWindow;
+extern P_GetFocus      __sys_GetFocus;
 
 /*---------------------------------------------------------------------------
- * Function Pointer Typedefs for User32 APIs newly hooked by AgentPod
+ * Function Pointer Typedefs for User32 APIs hooked by AgentPod
  *---------------------------------------------------------------------------*/
 
 typedef BOOL     (WINAPI *P_AP_ShowWindow)(HWND hWnd, int nCmdShow);
+typedef BOOL     (WINAPI *P_AP_SetWindowPlacement)(HWND hWnd, const WINDOWPLACEMENT *lpwndpl);
+typedef HDWP     (WINAPI *P_AP_DeferWindowPos)(
+    HDWP hWinPosInfo, HWND hWnd, HWND hWndInsertAfter,
+    int x, int y, int cx, int cy, UINT uFlags);
 typedef BOOL     (WINAPI *P_AP_GetCursorPos)(LPPOINT lpPoint);
 typedef BOOL     (WINAPI *P_AP_GetPhysicalCursorPos)(LPPOINT lpPoint);
 typedef DWORD    (WINAPI *P_AP_GetMessagePos)(void);
@@ -32,6 +43,8 @@ typedef BOOL     (WINAPI *P_AP_GetClipCursor)(LPRECT lpRect);
 typedef SHORT    (WINAPI *P_AP_GetKeyState)(int nVirtKey);
 typedef SHORT    (WINAPI *P_AP_GetAsyncKeyState)(int vKey);
 typedef BOOL     (WINAPI *P_AP_GetKeyboardState)(PBYTE lpKeyState);
+typedef VOID     (WINAPI *P_AP_keybd_event)(BYTE bVk, BYTE bScan, DWORD dwFlags, ULONG_PTR dwExtraInfo);
+typedef VOID     (WINAPI *P_AP_mouse_event)(DWORD dwFlags, DWORD dx, DWORD dy, DWORD dwData, ULONG_PTR dwExtraInfo);
 typedef HWND     (WINAPI *P_AP_GetForegroundWindow)(void);
 typedef HWND     (WINAPI *P_AP_GetActiveWindow)(void);
 typedef HWND     (WINAPI *P_AP_GetFocus)(void);
@@ -50,15 +63,14 @@ typedef DWORD    (WINAPI *P_AP_GetClipboardSequenceNumber)(void);
 typedef HWND     (WINAPI *P_AP_GetOpenClipboardWindow)(void);
 typedef HWND     (WINAPI *P_AP_GetClipboardOwner)(void);
 typedef UINT     (WINAPI *P_AP_EnumClipboardFormats)(UINT format);
-typedef BOOL     (WINAPI *P_AP_ConvertStringSecurityDescriptorToSecurityDescriptorW)(
-    LPCWSTR StringSecurityDescriptor, DWORD StringSDRevision,
-    PSECURITY_DESCRIPTOR *SecurityDescriptor, PULONG SecurityDescriptorSize);
 
 /*---------------------------------------------------------------------------
  * Trampolines (original User32 functions)
  *---------------------------------------------------------------------------*/
 
 static P_AP_ShowWindow                  __ap_ShowWindow                  = NULL;
+static P_AP_SetWindowPlacement          __ap_SetWindowPlacement          = NULL;
+static P_AP_DeferWindowPos              __ap_DeferWindowPos              = NULL;
 static P_AP_GetCursorPos                __ap_GetCursorPos                = NULL;
 static P_AP_GetPhysicalCursorPos        __ap_GetPhysicalCursorPos        = NULL;
 static P_AP_GetMessagePos               __ap_GetMessagePos               = NULL;
@@ -66,6 +78,8 @@ static P_AP_GetClipCursor               __ap_GetClipCursor               = NULL;
 static P_AP_GetKeyState                 __ap_GetKeyState                 = NULL;
 static P_AP_GetAsyncKeyState            __ap_GetAsyncKeyState            = NULL;
 static P_AP_GetKeyboardState            __ap_GetKeyboardState            = NULL;
+static P_AP_keybd_event                 __ap_keybd_event                 = NULL;
+static P_AP_mouse_event                 __ap_mouse_event                 = NULL;
 static P_AP_GetForegroundWindow         __ap_GetForegroundWindow         = NULL;
 static P_AP_GetActiveWindow             __ap_GetActiveWindow             = NULL;
 static P_AP_GetFocus                    __ap_GetFocus                    = NULL;
@@ -89,26 +103,93 @@ static P_AP_EnumClipboardFormats        __ap_EnumClipboardFormats        = NULL;
  * Module State
  *---------------------------------------------------------------------------*/
 
-static BOOLEAN       g_AgentPod_Enabled         = FALSE;
-static BOOLEAN       g_AgentPod_HideTaskbar     = FALSE;
-static HANDLE        g_AgentPod_ShmHandle       = NULL;
-static AGENTPOD_SHM *g_AgentPod_Shm             = NULL;
-static RECT          g_AgentPod_IniRect         = { 0, 0, 0, 0 };
-static BOOLEAN       g_AgentPod_HasIniRect      = FALSE;
+static volatile LONG       g_AgentPod_InitOnce        = 0;
+static volatile LONG       g_AgentPod_Enabled         = 0;
+static BOOLEAN             g_AgentPod_HideTaskbar     = FALSE;
 
-/* Process-local clipboard state */
-static CRITICAL_SECTION g_AgentPod_ClipCs;
-static BOOLEAN          g_AgentPod_ClipCsInit   = FALSE;
-static BOOLEAN          g_AgentPod_ClipOpen     = FALSE;
-static HWND             g_AgentPod_ClipOpenHwnd = NULL;
-static DWORD            g_AgentPod_ClipOpenTid  = 0;
+/* Split SHM views: _Cfg is strictly read-only in sandbox; _State is RW */
+static HANDLE              g_AgentPod_CfgHandle       = NULL;
+static const AGENTPOD_CFG *g_AgentPod_Cfg             = NULL;
+static AGENTPOD_CFG        g_AgentPod_LocalCfg        = { 0 };
 
-#define AP_CLIP_HGLOBAL_SLOTS 8
-static HGLOBAL          g_AgentPod_ClipHandles[AP_CLIP_HGLOBAL_SLOTS] = { 0 };
-static ULONG            g_AgentPod_ClipHandleIdx = 0;
+static HANDLE              g_AgentPod_StateHandle     = NULL;
+static AGENTPOD_STATE     *g_AgentPod_State           = NULL;
+static HANDLE              g_AgentPod_ClipMutex       = NULL;
+
+static RECT                g_AgentPod_IniRect         = { 0, 0, 0, 0 };
+static BOOLEAN             g_AgentPod_HasIniRect      = FALSE;
+
+/* Process-local clipboard state & UAF-safe HGLOBAL cache */
+static CRITICAL_SECTION    g_AgentPod_ClipCs;
+static BOOLEAN             g_AgentPod_ClipCsInit      = FALSE;
+static BOOLEAN             g_AgentPod_ClipOpen        = FALSE;
+static HWND                g_AgentPod_ClipOpenHwnd    = NULL;
+static DWORD               g_AgentPod_ClipOpenTid     = 0;
+
+/* Deferred OLE delayed-rendering state (avoids synchronous SendMessage deadlock) */
+static UINT                g_AgentPod_DelayedFormat   = 0;
+static HWND                g_AgentPod_DelayedOwner    = NULL;
+static volatile LONG       g_AgentPod_InRenderFormat  = 0;
+
+#define AP_CLIP_CACHE_SLOTS 16
+typedef struct _AP_CLIP_CACHE_ENTRY {
+    ULONG   clip_seq;
+    UINT    format;
+    HGLOBAL hMem;
+} AP_CLIP_CACHE_ENTRY;
+
+static AP_CLIP_CACHE_ENTRY g_AgentPod_ClipCache[AP_CLIP_CACHE_SLOTS] = { 0 };
+
+#define AP_CLIP_OWNED_SLOTS 32
+static HGLOBAL             g_AgentPod_OwnedHandles[AP_CLIP_OWNED_SLOTS] = { 0 };
 
 /* Re-entrancy guard for synthetic SetFocus notifications (Win32 TLS, no CRT _tls_index) */
-static DWORD g_AgentPod_FocusTlsIdx = TLS_OUT_OF_INDEXES;
+static DWORD               g_AgentPod_FocusTlsIdx     = TLS_OUT_OF_INDEXES;
+
+/*---------------------------------------------------------------------------
+ * Atomic & Seqlock Helpers (Win32 & x64 safe)
+ *---------------------------------------------------------------------------*/
+
+static __inline ULONG AgentPod_ReadU32(const volatile ULONG *p)
+{
+    /* Pure read-only atomic load: NEVER use InterlockedCompareExchange (LOCK CMPXCHG)
+     * here because x86/x64 LOCK CMPXCHG always performs a write cycle and faults
+     * with 0xC0000005 on PAGE_READONLY (_Cfg) mappings! */
+    ULONG v = *p;
+    _ReadBarrier();
+    return v;
+}
+
+static __inline LONG AgentPod_ReadI32(const volatile LONG *p)
+{
+    LONG v = *p;
+    _ReadBarrier();
+    return v;
+}
+
+static __inline HWND AgentPod_ReadHwnd(const volatile ULONG64 *p)
+{
+#ifdef _WIN64
+    ULONG64 v = *p;
+    _ReadBarrier();
+    return (HWND)(ULONG_PTR)v;
+#else
+    LONG64 v = InterlockedCompareExchange64((volatile LONG64 *)p, 0, 0);
+    return (HWND)(ULONG_PTR)(ULONG64)v;
+#endif
+}
+
+static __inline void AgentPod_WriteHwnd(volatile ULONG64 *p, HWND h)
+{
+    InterlockedExchange64((volatile LONG64 *)p, (LONG64)(ULONG_PTR)h);
+}
+
+static __inline BOOLEAN AgentPod_IsLiveHandle(void)
+{
+    return (InterlockedCompareExchange(&g_AgentPod_Enabled, 0, 0) != 0 &&
+            g_AgentPod_Cfg != NULL &&
+            g_AgentPod_State != NULL) ? TRUE : FALSE;
+}
 
 /*---------------------------------------------------------------------------
  * Internal Helpers
@@ -167,16 +248,39 @@ static BOOLEAN AgentPod_ParseIniRect(const WCHAR *str, RECT *outRect)
     return TRUE;
 }
 
+/* Lock-free Seqlock read of Host-owned read-only monitor rectangle */
 static BOOLEAN AgentPod_GetMonitorRect(RECT *rc)
 {
-    if (g_AgentPod_Shm &&
-        g_AgentPod_Shm->mon_right > g_AgentPod_Shm->mon_left &&
-        g_AgentPod_Shm->mon_bottom > g_AgentPod_Shm->mon_top) {
-        rc->left   = g_AgentPod_Shm->mon_left;
-        rc->top    = g_AgentPod_Shm->mon_top;
-        rc->right  = g_AgentPod_Shm->mon_right;
-        rc->bottom = g_AgentPod_Shm->mon_bottom;
-        return TRUE;
+    const AGENTPOD_CFG *cfg = g_AgentPod_Cfg;
+    if (cfg) {
+        int tries;
+        for (tries = 0; tries < 16; ++tries) {
+            ULONG s1 = AgentPod_ReadU32(&cfg->cfg_seq);
+            LONG l, t, r, b;
+            ULONG s2;
+
+            if (s1 & 1u) {
+                SwitchToThread();
+                continue;
+            }
+            MemoryBarrier();
+            l = cfg->mon_left;
+            t = cfg->mon_top;
+            r = cfg->mon_right;
+            b = cfg->mon_bottom;
+            MemoryBarrier();
+            s2 = AgentPod_ReadU32(&cfg->cfg_seq);
+            if (s1 == s2) {
+                if (r > l && b > t) {
+                    rc->left   = l;
+                    rc->top    = t;
+                    rc->right  = r;
+                    rc->bottom = b;
+                    return TRUE;
+                }
+                break;
+            }
+        }
     }
     if (g_AgentPod_HasIniRect) {
         *rc = g_AgentPod_IniRect;
@@ -223,146 +327,364 @@ static HMONITOR AgentPod_GetTargetHMonitor(void)
     return NULL;
 }
 
-static void AgentPod_ClipLock(void)
+/* Cross-process clipboard lock: Named Mutex preferred, safe spinlock fallback (never breaks mutex!) */
+static BOOLEAN AgentPod_ClipLock(void)
 {
-    if (!g_AgentPod_Shm)
-        return;
-    ULONG spins = 0;
-    while (InterlockedCompareExchange(&g_AgentPod_Shm->clip_lock, 1, 0) != 0) {
-        if (++spins > 200) {
-            Sleep(1);
-            if (spins > 2000) {
-                /* Safety break against dead process holding lock */
-                InterlockedExchange(&g_AgentPod_Shm->clip_lock, 1);
-                break;
+    if (!g_AgentPod_State)
+        return FALSE;
+
+    if (g_AgentPod_ClipMutex) {
+        DWORD wr = WaitForSingleObject(g_AgentPod_ClipMutex, 2000);
+        if (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED)
+            return TRUE;
+        return FALSE;
+    }
+
+    {
+        ULONG spins = 0;
+        while (InterlockedCompareExchange(&g_AgentPod_State->clip_lock, 1, 0) != 0) {
+            if (++spins > 200) {
+                Sleep(1);
+                if (spins > 1000)
+                    return FALSE; /* Timeout safely instead of breaking mutual exclusion */
+            } else {
+                SwitchToThread();
             }
-        } else {
-            SwitchToThread();
         }
     }
+    return TRUE;
 }
 
 static void AgentPod_ClipUnlock(void)
 {
-    if (!g_AgentPod_Shm)
+    if (!g_AgentPod_State)
         return;
-    InterlockedExchange(&g_AgentPod_Shm->clip_lock, 0);
+
+    if (g_AgentPod_ClipMutex) {
+        ReleaseMutex(g_AgentPod_ClipMutex);
+    } else {
+        InterlockedExchange(&g_AgentPod_State->clip_lock, 0);
+    }
 }
 
-static HGLOBAL AgentPod_TrackClipGlobal(HGLOBAL hMem)
+static BOOLEAN AgentPod_IsGlobalUnlocked(HGLOBAL hMem)
 {
+    UINT flags;
     if (!hMem)
-        return NULL;
-    if (g_AgentPod_ClipCsInit)
-        EnterCriticalSection(&g_AgentPod_ClipCs);
-    {
-        ULONG idx = g_AgentPod_ClipHandleIdx % AP_CLIP_HGLOBAL_SLOTS;
-        if (g_AgentPod_ClipHandles[idx]) {
-            GlobalFree(g_AgentPod_ClipHandles[idx]);
+        return FALSE;
+    flags = GlobalFlags(hMem);
+    if (flags == GMEM_INVALID_HANDLE)
+        return FALSE;
+    return ((flags & GMEM_LOCKCOUNT) == 0) ? TRUE : FALSE;
+}
+
+/* Reclaim stale GetClipboardData HGLOBALs whose clip_seq != keepSeq and lock count == 0 */
+static void AgentPod_SweepClipCacheLocked(ULONG keepSeq, BOOLEAN freeAll)
+{
+    int i;
+    for (i = 0; i < AP_CLIP_CACHE_SLOTS; ++i) {
+        HGLOBAL h = g_AgentPod_ClipCache[i].hMem;
+        if (!h)
+            continue;
+        if (freeAll || g_AgentPod_ClipCache[i].clip_seq != keepSeq) {
+            if (AgentPod_IsGlobalUnlocked(h)) {
+                GlobalFree(h);
+                g_AgentPod_ClipCache[i].hMem     = NULL;
+                g_AgentPod_ClipCache[i].clip_seq = 0;
+                g_AgentPod_ClipCache[i].format   = 0;
+            }
         }
-        g_AgentPod_ClipHandles[idx] = hMem;
-        g_AgentPod_ClipHandleIdx++;
     }
-    if (g_AgentPod_ClipCsInit)
-        LeaveCriticalSection(&g_AgentPod_ClipCs);
+}
+
+/* Reclaim caller-handed HGLOBALs from SetClipboardData when unlocked */
+static void AgentPod_SweepOwnedGlobalsLocked(void)
+{
+    int i;
+    for (i = 0; i < AP_CLIP_OWNED_SLOTS; ++i) {
+        HGLOBAL h = g_AgentPod_OwnedHandles[i];
+        if (!h)
+            continue;
+        if (AgentPod_IsGlobalUnlocked(h)) {
+            GlobalFree(h);
+            g_AgentPod_OwnedHandles[i] = NULL;
+        }
+    }
+}
+
+static void AgentPod_TrackOwnedGlobal(HGLOBAL hMem)
+{
+    int i;
+    if (!hMem || !g_AgentPod_ClipCsInit)
+        return;
+
+    EnterCriticalSection(&g_AgentPod_ClipCs);
+    for (i = 0; i < AP_CLIP_OWNED_SLOTS; ++i) {
+        if (g_AgentPod_OwnedHandles[i] == hMem) {
+            LeaveCriticalSection(&g_AgentPod_ClipCs);
+            return;
+        }
+    }
+    for (i = 0; i < AP_CLIP_OWNED_SLOTS; ++i) {
+        if (!g_AgentPod_OwnedHandles[i]) {
+            g_AgentPod_OwnedHandles[i] = hMem;
+            LeaveCriticalSection(&g_AgentPod_ClipCs);
+            return;
+        }
+    }
+    /* Table full: sweep unlocked handles and store in first free slot */
+    AgentPod_SweepOwnedGlobalsLocked();
+    for (i = 0; i < AP_CLIP_OWNED_SLOTS; ++i) {
+        if (!g_AgentPod_OwnedHandles[i]) {
+            g_AgentPod_OwnedHandles[i] = hMem;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_AgentPod_ClipCs);
+}
+
+static HGLOBAL AgentPod_LookupClipCache(ULONG seq, UINT fmt)
+{
+    int i;
+    HGLOBAL found = NULL;
+    if (!g_AgentPod_ClipCsInit)
+        return NULL;
+
+    EnterCriticalSection(&g_AgentPod_ClipCs);
+    for (i = 0; i < AP_CLIP_CACHE_SLOTS; ++i) {
+        if (g_AgentPod_ClipCache[i].hMem &&
+            g_AgentPod_ClipCache[i].clip_seq == seq &&
+            g_AgentPod_ClipCache[i].format == fmt) {
+            found = g_AgentPod_ClipCache[i].hMem;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_AgentPod_ClipCs);
+    return found;
+}
+
+static HGLOBAL AgentPod_StoreClipCache(ULONG seq, UINT fmt, HGLOBAL hMem)
+{
+    int i;
+    int freeIdx = -1;
+    if (!hMem || !g_AgentPod_ClipCsInit)
+        return hMem;
+
+    EnterCriticalSection(&g_AgentPod_ClipCs);
+    /* First try to reclaim stale entries not matching current seq */
+    AgentPod_SweepClipCacheLocked(seq, FALSE);
+
+    for (i = 0; i < AP_CLIP_CACHE_SLOTS; ++i) {
+        if (g_AgentPod_ClipCache[i].hMem &&
+            g_AgentPod_ClipCache[i].clip_seq == seq &&
+            g_AgentPod_ClipCache[i].format == fmt) {
+            /* Another thread raced and cached the same (seq, fmt): free our duplicate */
+            HGLOBAL existing = g_AgentPod_ClipCache[i].hMem;
+            LeaveCriticalSection(&g_AgentPod_ClipCs);
+            GlobalFree(hMem);
+            return existing;
+        }
+        if (!g_AgentPod_ClipCache[i].hMem && freeIdx < 0)
+            freeIdx = i;
+    }
+
+    if (freeIdx >= 0) {
+        g_AgentPod_ClipCache[freeIdx].clip_seq = seq;
+        g_AgentPod_ClipCache[freeIdx].format   = fmt;
+        g_AgentPod_ClipCache[freeIdx].hMem     = hMem;
+    }
+    LeaveCriticalSection(&g_AgentPod_ClipCs);
     return hMem;
 }
 
 static BOOLEAN AgentPod_InitSharedMemory(void)
 {
-    WCHAR shmName[160];
-    BOOLEAN createdNew = FALSE;
-    HANDLE hMap = NULL;
-    AGENTPOD_SHM *view = NULL;
+    WCHAR cfgName[160];
+    WCHAR stateName[160];
+    WCHAR mtxName[160];
+    HANDLE hCfgMap = NULL;
+    const AGENTPOD_CFG *cfgView = NULL;
+    HANDLE hStateMap = NULL;
+    AGENTPOD_STATE *stateView = NULL;
+    HANDLE hMtx = NULL;
+    int spins;
 
     if (!Dll_BoxName || !Dll_BoxName[0])
         return FALSE;
 
-    Sbie_snwprintf(shmName, 160, L"%s%s", AGENTPOD_SHM_PREFIX_W, Dll_BoxName);
+    Sbie_snwprintf(cfgName,   160, L"%s%s%s", AGENTPOD_SHM_PREFIX_W, Dll_BoxName, AGENTPOD_CFG_SUFFIX_W);
+    Sbie_snwprintf(stateName, 160, L"%s%s%s", AGENTPOD_SHM_PREFIX_W, Dll_BoxName, AGENTPOD_STATE_SUFFIX_W);
+    Sbie_snwprintf(mtxName,   160, L"%s%s%s", AGENTPOD_SHM_PREFIX_W, Dll_BoxName, AGENTPOD_CLIPMTX_SUFFIX_W);
 
-    /* Prefer opening existing SHM created by AgentPod Daemon (with Low Integrity DACL) */
-    hMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, shmName);
-    if (!hMap) {
-        /* Fallback: create SHM safely without calling advapi32 under Loader Lock */
-        hMap = CreateFileMappingW(
-            INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
-            0, (DWORD)sizeof(AGENTPOD_SHM), shmName);
-
-        if (hMap && GetLastError() != ERROR_ALREADY_EXISTS)
-            createdNew = TRUE;
-    }
-
-    if (!hMap)
-        return FALSE;
-
-    view = (AGENTPOD_SHM *)MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(AGENTPOD_SHM));
-    if (!view) {
-        CloseHandle(hMap);
-        return FALSE;
-    }
-
-    if (createdNew || view->magic != AGENTPOD_SHM_MAGIC) {
-        memset(view, 0, sizeof(AGENTPOD_SHM));
-        view->magic   = AGENTPOD_SHM_MAGIC;
-        view->version = AGENTPOD_SHM_VERSION;
-        view->flags   = AGENTPOD_FLAG_ENABLED |
-                        AGENTPOD_FLAG_CONFINE_MON |
-                        AGENTPOD_FLAG_VIRTUAL_INPUT |
-                        AGENTPOD_FLAG_VIRTUAL_CLIP;
-        if (g_AgentPod_HideTaskbar)
-            view->flags |= AGENTPOD_FLAG_HIDE_TASKBAR;
-
-        if (g_AgentPod_HasIniRect) {
-            view->mon_left   = g_AgentPod_IniRect.left;
-            view->mon_top    = g_AgentPod_IniRect.top;
-            view->mon_right  = g_AgentPod_IniRect.right;
-            view->mon_bottom = g_AgentPod_IniRect.bottom;
-            view->cursor_x   = (g_AgentPod_IniRect.left + g_AgentPod_IniRect.right) / 2;
-            view->cursor_y   = (g_AgentPod_IniRect.top + g_AgentPod_IniRect.bottom) / 2;
-            view->last_msg_x = view->cursor_x;
-            view->last_msg_y = view->cursor_y;
+    /* 1. Open Host-owned Read-Only control plane (_Cfg) */
+    hCfgMap = OpenFileMappingW(FILE_MAP_READ, FALSE, cfgName);
+    if (hCfgMap) {
+        cfgView = (const AGENTPOD_CFG *)MapViewOfFile(hCfgMap, FILE_MAP_READ, 0, 0, sizeof(AGENTPOD_CFG));
+        if (cfgView) {
+            for (spins = 0; spins < 50; ++spins) {
+                ULONG m = AgentPod_ReadU32(&cfgView->magic);
+                if (m == AGENTPOD_SHM_MAGIC)
+                    break;
+                if (m != AGENTPOD_SHM_INIT_MAGIC)
+                    break;
+                Sleep(1);
+            }
+            if (AgentPod_ReadU32(&cfgView->magic) != AGENTPOD_SHM_MAGIC ||
+                cfgView->version != AGENTPOD_SHM_VERSION) {
+                UnmapViewOfFile(cfgView);
+                cfgView = NULL;
+                CloseHandle(hCfgMap);
+                hCfgMap = NULL;
+            }
+        } else {
+            CloseHandle(hCfgMap);
+            hCfgMap = NULL;
         }
-        view->clip_seq = 1;
-        view->seq = 1;
-    } else if (g_AgentPod_HasIniRect && view->mon_right <= view->mon_left) {
-        /* Daemon left rect empty -> seed from Sandboxie.ini */
-        view->mon_left   = g_AgentPod_IniRect.left;
-        view->mon_top    = g_AgentPod_IniRect.top;
-        view->mon_right  = g_AgentPod_IniRect.right;
-        view->mon_bottom = g_AgentPod_IniRect.bottom;
     }
 
-    g_AgentPod_ShmHandle = hMap;
-    g_AgentPod_Shm       = view;
+    if (cfgView) {
+        g_AgentPod_CfgHandle = hCfgMap;
+        g_AgentPod_Cfg       = cfgView;
+    } else {
+        /* Standalone fallback (no Host Daemon running): build local immutable config from Sandboxie.ini */
+        memset(&g_AgentPod_LocalCfg, 0, sizeof(g_AgentPod_LocalCfg));
+        g_AgentPod_LocalCfg.version = AGENTPOD_SHM_VERSION;
+        g_AgentPod_LocalCfg.flags   = AGENTPOD_FLAG_ENABLED |
+                                      AGENTPOD_FLAG_CONFINE_MON |
+                                      AGENTPOD_FLAG_VIRTUAL_INPUT |
+                                      AGENTPOD_FLAG_VIRTUAL_CLIP;
+        if (g_AgentPod_HideTaskbar)
+            g_AgentPod_LocalCfg.flags |= AGENTPOD_FLAG_HIDE_TASKBAR;
+        if (g_AgentPod_HasIniRect) {
+            g_AgentPod_LocalCfg.mon_left   = g_AgentPod_IniRect.left;
+            g_AgentPod_LocalCfg.mon_top    = g_AgentPod_IniRect.top;
+            g_AgentPod_LocalCfg.mon_right  = g_AgentPod_IniRect.right;
+            g_AgentPod_LocalCfg.mon_bottom = g_AgentPod_IniRect.bottom;
+        }
+        g_AgentPod_LocalCfg.cfg_seq = 2;
+        g_AgentPod_LocalCfg.magic   = AGENTPOD_SHM_MAGIC;
+        g_AgentPod_Cfg              = &g_AgentPod_LocalCfg;
+    }
+
+    /* 2. Open or create mutable per-Pod state plane (_State) */
+    hStateMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, stateName);
+    if (!hStateMap) {
+        hStateMap = CreateFileMappingW(
+            INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+            0, (DWORD)sizeof(AGENTPOD_STATE), stateName);
+    }
+    if (!hStateMap)
+        goto fail;
+
+    stateView = (AGENTPOD_STATE *)MapViewOfFile(
+        hStateMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(AGENTPOD_STATE));
+    if (!stateView)
+        goto fail;
+
+    /* Three-state atomic initialization (0 -> INIT -> MAGIC) prevents cross-process memset races */
+    {
+        ULONG prevMagic = (ULONG)InterlockedCompareExchange(
+            (volatile LONG *)&stateView->magic, (LONG)AGENTPOD_SHM_INIT_MAGIC, 0);
+
+        if (prevMagic == 0) {
+            RECT mon;
+            memset(((UCHAR *)stateView) + sizeof(ULONG), 0, sizeof(AGENTPOD_STATE) - sizeof(ULONG));
+            stateView->version       = AGENTPOD_SHM_VERSION;
+            stateView->seq           = 1;
+            stateView->clip_rect_seq = 2;
+            stateView->clip_seq      = 1;
+            if (AgentPod_GetMonitorRect(&mon)) {
+                LONG cx = (mon.left + mon.right) / 2;
+                LONG cy = (mon.top + mon.bottom) / 2;
+                stateView->cursor_x   = cx;
+                stateView->cursor_y   = cy;
+                stateView->last_msg_x = cx;
+                stateView->last_msg_y = cy;
+            }
+            MemoryBarrier();
+            InterlockedExchange((volatile LONG *)&stateView->magic, (LONG)AGENTPOD_SHM_MAGIC);
+        } else if (prevMagic == AGENTPOD_SHM_INIT_MAGIC) {
+            for (spins = 0; spins < 100; ++spins) {
+                if (AgentPod_ReadU32(&stateView->magic) == AGENTPOD_SHM_MAGIC)
+                    break;
+                Sleep(1);
+            }
+        }
+
+        if (AgentPod_ReadU32(&stateView->magic) != AGENTPOD_SHM_MAGIC ||
+            stateView->version != AGENTPOD_SHM_VERSION) {
+            goto fail;
+        }
+    }
+
+    /* 3. Open (or fallback-create) cross-process clipboard Named Mutex */
+    hMtx = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, mtxName);
+    if (!hMtx) {
+        hMtx = CreateMutexW(NULL, FALSE, mtxName);
+    }
+
+    g_AgentPod_StateHandle = hStateMap;
+    g_AgentPod_State       = stateView;
+    g_AgentPod_ClipMutex   = hMtx;
     return TRUE;
+
+fail:
+    if (stateView)
+        UnmapViewOfFile(stateView);
+    if (hStateMap)
+        CloseHandle(hStateMap);
+    if (g_AgentPod_CfgHandle) {
+        if (g_AgentPod_Cfg && g_AgentPod_Cfg != &g_AgentPod_LocalCfg)
+            UnmapViewOfFile(g_AgentPod_Cfg);
+        CloseHandle(g_AgentPod_CfgHandle);
+        g_AgentPod_CfgHandle = NULL;
+    }
+    g_AgentPod_Cfg = NULL;
+    return FALSE;
 }
 
 /*---------------------------------------------------------------------------
- * Status Accessors
+ * Status Accessors (flags strictly read from Host-owned read-only _Cfg!)
  *---------------------------------------------------------------------------*/
 
 _FX BOOLEAN AgentPod_IsEnabled(void)
 {
-    return (g_AgentPod_Enabled && g_AgentPod_Shm &&
-            (g_AgentPod_Shm->flags & AGENTPOD_FLAG_ENABLED)) ? TRUE : FALSE;
+    if (!AgentPod_IsLiveHandle())
+        return FALSE;
+    return (AgentPod_ReadU32(&g_AgentPod_Cfg->flags) & AGENTPOD_FLAG_ENABLED) ? TRUE : FALSE;
 }
 
 _FX BOOLEAN AgentPod_IsConfineMonitorEnabled(void)
 {
-    return (AgentPod_IsEnabled() &&
-            (g_AgentPod_Shm->flags & AGENTPOD_FLAG_CONFINE_MON)) ? TRUE : FALSE;
+    if (!AgentPod_IsLiveHandle())
+        return FALSE;
+    {
+        ULONG f = AgentPod_ReadU32(&g_AgentPod_Cfg->flags);
+        return ((f & (AGENTPOD_FLAG_ENABLED | AGENTPOD_FLAG_CONFINE_MON)) ==
+                (AGENTPOD_FLAG_ENABLED | AGENTPOD_FLAG_CONFINE_MON)) ? TRUE : FALSE;
+    }
 }
 
 _FX BOOLEAN AgentPod_IsVirtualInputEnabled(void)
 {
-    return (AgentPod_IsEnabled() &&
-            (g_AgentPod_Shm->flags & AGENTPOD_FLAG_VIRTUAL_INPUT)) ? TRUE : FALSE;
+    if (!AgentPod_IsLiveHandle())
+        return FALSE;
+    {
+        ULONG f = AgentPod_ReadU32(&g_AgentPod_Cfg->flags);
+        return ((f & (AGENTPOD_FLAG_ENABLED | AGENTPOD_FLAG_VIRTUAL_INPUT)) ==
+                (AGENTPOD_FLAG_ENABLED | AGENTPOD_FLAG_VIRTUAL_INPUT)) ? TRUE : FALSE;
+    }
 }
 
 _FX BOOLEAN AgentPod_IsVirtualClipEnabled(void)
 {
-    return (AgentPod_IsEnabled() &&
-            (g_AgentPod_Shm->flags & AGENTPOD_FLAG_VIRTUAL_CLIP)) ? TRUE : FALSE;
+    if (!AgentPod_IsLiveHandle())
+        return FALSE;
+    {
+        ULONG f = AgentPod_ReadU32(&g_AgentPod_Cfg->flags);
+        return ((f & (AGENTPOD_FLAG_ENABLED | AGENTPOD_FLAG_VIRTUAL_CLIP)) ==
+                (AGENTPOD_FLAG_ENABLED | AGENTPOD_FLAG_VIRTUAL_CLIP)) ? TRUE : FALSE;
+    }
 }
 
 /*---------------------------------------------------------------------------
@@ -375,6 +697,7 @@ _FX void AgentPod_AdjustCreateWindow(
 {
     RECT mon;
     int monW, monH, w, h, x, y;
+    BOOLEAN isHiddenZero;
 
     if (!AgentPod_IsConfineMonitorEnabled())
         return;
@@ -385,7 +708,7 @@ _FX void AgentPod_AdjustCreateWindow(
 
     if (pDwExStyle) {
         *pDwExStyle &= ~WS_EX_TOPMOST;
-        if (g_AgentPod_HideTaskbar || (g_AgentPod_Shm->flags & AGENTPOD_FLAG_HIDE_TASKBAR)) {
+        if (g_AgentPod_HideTaskbar || (AgentPod_ReadU32(&g_AgentPod_Cfg->flags) & AGENTPOD_FLAG_HIDE_TASKBAR)) {
             *pDwExStyle &= ~WS_EX_APPWINDOW;
             *pDwExStyle |= WS_EX_TOOLWINDOW;
         }
@@ -404,15 +727,20 @@ _FX void AgentPod_AdjustCreateWindow(
     x = pX ? *pX : CW_USEDEFAULT;
     y = pY ? *pY : CW_USEDEFAULT;
 
-    if (w == CW_USEDEFAULT || w <= 0)
-        w = (monW > 80) ? (monW - 40) : monW;
-    else if (w > monW)
-        w = monW;
+    /* Do not inflate hidden 0x0 utility/OLE windows (e.g. OleMainThreadWndClass) */
+    isHiddenZero = (!(dwStyle & WS_VISIBLE) && w == 0 && h == 0) ? TRUE : FALSE;
 
-    if (h == CW_USEDEFAULT || h <= 0)
-        h = (monH > 80) ? (monH - 40) : monH;
-    else if (h > monH)
-        h = monH;
+    if (!isHiddenZero) {
+        if (w == CW_USEDEFAULT || w <= 0)
+            w = (monW > 80) ? (monW - 40) : monW;
+        else if (w > monW)
+            w = monW;
+
+        if (h == CW_USEDEFAULT || h <= 0)
+            h = (monH > 80) ? (monH - 40) : monH;
+        else if (h > monH)
+            h = monH;
+    }
 
     if (x == CW_USEDEFAULT || y == CW_USEDEFAULT) {
         x = mon.left + (monW - w) / 2;
@@ -445,14 +773,31 @@ _FX void AgentPod_OnWindowCreated(HWND hWnd, DWORD dwStyle, HWND hWndParent)
     if ((dwStyle & WS_CHILD) || hWndParent == HWND_MESSAGE)
         return;
 
-    /* If Pod has no virtual foreground window yet (or previous was destroyed), adopt this one */
-    if (g_AgentPod_Shm) {
-        HWND curFg = (HWND)(ULONG_PTR)g_AgentPod_Shm->fg_hwnd;
+    /* Ignore hidden / utility / 0x0 windows so they never steal initial fg_hwnd */
+    if (!(dwStyle & WS_VISIBLE))
+        return;
+
+    if (__sys_GetWindowLongW) {
+        LONG exStyle = __sys_GetWindowLongW(hWnd, GWL_EXSTYLE);
+        if (exStyle & WS_EX_NOACTIVATE)
+            return;
+    }
+    if (__sys_GetWindowRect) {
+        RECT r = { 0, 0, 0, 0 };
+        if (__sys_GetWindowRect(hWnd, &r)) {
+            if ((r.right - r.left) <= 0 || (r.bottom - r.top) <= 0)
+                return;
+        }
+    }
+
+    /* If Pod has no live virtual foreground window yet, adopt this visible top-level window */
+    if (g_AgentPod_State) {
+        HWND curFg = AgentPod_ReadHwnd(&g_AgentPod_State->fg_hwnd);
         if (!curFg || !__sys_IsWindow(curFg)) {
-            g_AgentPod_Shm->fg_hwnd     = (ULONG64)(ULONG_PTR)hWnd;
-            g_AgentPod_Shm->active_hwnd = (ULONG64)(ULONG_PTR)hWnd;
-            g_AgentPod_Shm->focus_hwnd  = (ULONG64)(ULONG_PTR)hWnd;
-            InterlockedIncrement((volatile LONG *)&g_AgentPod_Shm->seq);
+            AgentPod_WriteHwnd(&g_AgentPod_State->fg_hwnd, hWnd);
+            AgentPod_WriteHwnd(&g_AgentPod_State->active_hwnd, hWnd);
+            AgentPod_WriteHwnd(&g_AgentPod_State->focus_hwnd, hWnd);
+            InterlockedIncrement((volatile LONG *)&g_AgentPod_State->seq);
         }
     }
 }
@@ -488,6 +833,7 @@ _FX void AgentPod_AdjustSetWindowPos(
 {
     RECT mon, cur;
     int monW, monH, x, y, w, h;
+    BOOLEAN noMove, noSize;
 
     if (!AgentPod_IsEnabled() || !AgentPod_IsTopLevelWindow(hWnd))
         return;
@@ -502,7 +848,10 @@ _FX void AgentPod_AdjustSetWindowPos(
     if (!AgentPod_IsConfineMonitorEnabled() || !AgentPod_GetMonitorRect(&mon))
         return;
 
-    if (pFlags && (*pFlags & SWP_NOMOVE) && (*pFlags & SWP_NOSIZE))
+    noMove = (pFlags && (*pFlags & SWP_NOMOVE)) ? TRUE : FALSE;
+    noSize = (pFlags && (*pFlags & SWP_NOSIZE)) ? TRUE : FALSE;
+
+    if (noMove && noSize)
         return;
 
     monW = mon.right - mon.left;
@@ -513,25 +862,38 @@ _FX void AgentPod_AdjustSetWindowPos(
     cur.left = cur.top = cur.right = cur.bottom = 0;
     __sys_GetWindowRect(hWnd, &cur);
 
-    x = (pFlags && (*pFlags & SWP_NOMOVE)) ? cur.left : *pX;
-    y = (pFlags && (*pFlags & SWP_NOMOVE)) ? cur.top  : *pY;
-    w = (pFlags && (*pFlags & SWP_NOSIZE)) ? (cur.right - cur.left) : *pW;
-    h = (pFlags && (*pFlags & SWP_NOSIZE)) ? (cur.bottom - cur.top) : *pH;
+    x = noMove ? cur.left : *pX;
+    y = noMove ? cur.top  : *pY;
+    w = noSize ? (cur.right - cur.left) : *pW;
+    h = noSize ? (cur.bottom - cur.top) : *pH;
 
     if (w > monW) w = monW;
     if (h > monH) h = monH;
-    if (x < mon.left) x = mon.left;
-    if (y < mon.top)  y = mon.top;
-    if (x + w > mon.right)  x = mon.right - w;
-    if (y + h > mon.bottom) y = mon.bottom - h;
-    if (x < mon.left) x = mon.left;
-    if (y < mon.top)  y = mon.top;
 
-    if (!(pFlags && (*pFlags & SWP_NOMOVE))) {
+    if (noMove && !noSize) {
+        /* When caller keeps current (x, y) and grows size, clamp w/h so it cannot spill past right/bottom */
+        if (x >= mon.left && x < mon.right && x + w > mon.right) {
+            w = mon.right - x;
+            if (w < 1) w = 1;
+        }
+        if (y >= mon.top && y < mon.bottom && y + h > mon.bottom) {
+            h = mon.bottom - y;
+            if (h < 1) h = 1;
+        }
+    } else {
+        if (x < mon.left) x = mon.left;
+        if (y < mon.top)  y = mon.top;
+        if (x + w > mon.right)  x = mon.right - w;
+        if (y + h > mon.bottom) y = mon.bottom - h;
+        if (x < mon.left) x = mon.left;
+        if (y < mon.top)  y = mon.top;
+    }
+
+    if (!noMove) {
         *pX = x;
         *pY = y;
     }
-    if (!(pFlags && (*pFlags & SWP_NOSIZE))) {
+    if (!noSize) {
         *pW = w;
         *pH = h;
     }
@@ -539,12 +901,20 @@ _FX void AgentPod_AdjustSetWindowPos(
 
 static BOOL WINAPI AgentPod_ShowWindow(HWND hWnd, int nCmdShow)
 {
+    BOOLEAN wasIconic;
+
     if (!AgentPod_IsEnabled() || !AgentPod_IsTopLevelWindow(hWnd))
         return __ap_ShowWindow(hWnd, nCmdShow);
+
+    wasIconic = (__sys_IsIconic && __sys_IsIconic(hWnd)) ? TRUE : FALSE;
 
     /* Never steal real OS foreground when showing or maximizing a Pod window */
     if (nCmdShow == SW_SHOWMAXIMIZED || nCmdShow == SW_MAXIMIZE) {
         RECT mon;
+        if (wasIconic) {
+            /* Exit minimized 160x28 state first without stealing host OS focus */
+            __ap_ShowWindow(hWnd, SW_SHOWNOACTIVATE);
+        }
         if (AgentPod_IsConfineMonitorEnabled() && AgentPod_GetMonitorRect(&mon)) {
             __sys_SetWindowPos(
                 hWnd, HWND_TOP,
@@ -560,34 +930,78 @@ static BOOL WINAPI AgentPod_ShowWindow(HWND hWnd, int nCmdShow)
     if (nCmdShow == SW_SHOWNORMAL || nCmdShow == SW_SHOW ||
         nCmdShow == SW_RESTORE || nCmdShow == SW_SHOWDEFAULT) {
         RECT cur, mon;
+        BOOL res = __ap_ShowWindow(hWnd, SW_SHOWNOACTIVATE);
         if (AgentPod_IsConfineMonitorEnabled() && AgentPod_GetMonitorRect(&mon)) {
             if (__sys_GetWindowRect(hWnd, &cur)) {
                 int w = cur.right - cur.left;
                 int h = cur.bottom - cur.top;
                 int x = cur.left;
                 int y = cur.top;
-                if (x < mon.left || x >= mon.right || y < mon.top || y >= mon.bottom) {
+                if (w > 0 && h > 0 &&
+                    (x < mon.left || x + w > mon.right || y < mon.top || y + h > mon.bottom)) {
                     AgentPod_AdjustMoveWindow(hWnd, &x, &y, &w, &h);
                     __sys_SetWindowPos(
                         hWnd, HWND_TOP, x, y, w, h,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    AgentPod_SetForegroundWindow(hWnd);
-                    return TRUE;
                 }
             }
         }
         AgentPod_SetForegroundWindow(hWnd);
-        return __ap_ShowWindow(hWnd, SW_SHOWNOACTIVATE);
+        return res;
     }
 
     return __ap_ShowWindow(hWnd, nCmdShow);
 }
 
+static BOOL WINAPI AgentPod_SetWindowPlacement(HWND hWnd, const WINDOWPLACEMENT *lpwndpl)
+{
+    WINDOWPLACEMENT wp;
+    RECT mon;
+
+    if (!lpwndpl || !AgentPod_IsEnabled() || !AgentPod_IsTopLevelWindow(hWnd))
+        return __ap_SetWindowPlacement(hWnd, lpwndpl);
+
+    wp = *lpwndpl;
+
+    if (wp.showCmd == SW_SHOWNORMAL || wp.showCmd == SW_SHOW || wp.showCmd == SW_RESTORE) {
+        wp.showCmd = SW_SHOWNOACTIVATE;
+    } else if (wp.showCmd == SW_SHOWMAXIMIZED) {
+        wp.showCmd = SW_SHOWNOACTIVATE;
+        if (AgentPod_IsConfineMonitorEnabled() && AgentPod_GetMonitorRect(&mon)) {
+            wp.rcNormalPosition = mon;
+        }
+    }
+
+    if (AgentPod_IsConfineMonitorEnabled() && AgentPod_GetMonitorRect(&mon)) {
+        int x = wp.rcNormalPosition.left;
+        int y = wp.rcNormalPosition.top;
+        int w = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+        int h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+        if (w > 0 && h > 0) {
+            AgentPod_AdjustMoveWindow(hWnd, &x, &y, &w, &h);
+            wp.rcNormalPosition.left   = x;
+            wp.rcNormalPosition.top    = y;
+            wp.rcNormalPosition.right  = x + w;
+            wp.rcNormalPosition.bottom = y + h;
+        }
+    }
+
+    return __ap_SetWindowPlacement(hWnd, &wp);
+}
+
+static HDWP WINAPI AgentPod_DeferWindowPos(
+    HDWP hWinPosInfo, HWND hWnd, HWND hWndInsertAfter,
+    int x, int y, int cx, int cy, UINT uFlags)
+{
+    if (AgentPod_IsEnabled() && AgentPod_IsTopLevelWindow(hWnd)) {
+        AgentPod_AdjustSetWindowPos(hWnd, &hWndInsertAfter, &x, &y, &cx, &cy, &uFlags);
+    }
+    return __ap_DeferWindowPos(hWinPosInfo, hWnd, hWndInsertAfter, x, y, cx, cy, uFlags);
+}
+
 _FX HMONITOR AgentPod_MonitorFromWindow(HWND hWnd, DWORD dwFlags)
 {
     HMONITOR hMon;
-    (void)hWnd;
-    (void)dwFlags;
     if (AgentPod_IsConfineMonitorEnabled()) {
         hMon = AgentPod_GetTargetHMonitor();
         if (hMon)
@@ -677,8 +1091,8 @@ static BOOL WINAPI AgentPod_SystemParametersInfoW(
 static BOOL WINAPI AgentPod_GetCursorPos(LPPOINT lpPoint)
 {
     if (AgentPod_IsVirtualInputEnabled() && lpPoint) {
-        lpPoint->x = g_AgentPod_Shm->cursor_x;
-        lpPoint->y = g_AgentPod_Shm->cursor_y;
+        lpPoint->x = AgentPod_ReadI32(&g_AgentPod_State->cursor_x);
+        lpPoint->y = AgentPod_ReadI32(&g_AgentPod_State->cursor_y);
         return TRUE;
     }
     return __ap_GetCursorPos(lpPoint);
@@ -687,8 +1101,8 @@ static BOOL WINAPI AgentPod_GetCursorPos(LPPOINT lpPoint)
 static BOOL WINAPI AgentPod_GetPhysicalCursorPos(LPPOINT lpPoint)
 {
     if (AgentPod_IsVirtualInputEnabled() && lpPoint) {
-        lpPoint->x = g_AgentPod_Shm->cursor_x;
-        lpPoint->y = g_AgentPod_Shm->cursor_y;
+        lpPoint->x = AgentPod_ReadI32(&g_AgentPod_State->cursor_x);
+        lpPoint->y = AgentPod_ReadI32(&g_AgentPod_State->cursor_y);
         return TRUE;
     }
     return __ap_GetPhysicalCursorPos(lpPoint);
@@ -704,11 +1118,11 @@ _FX BOOL AgentPod_SetCursorPos(int x, int y)
             if (y < mon.top) y = mon.top;
             if (y >= mon.bottom) y = mon.bottom - 1;
         }
-        g_AgentPod_Shm->cursor_x   = x;
-        g_AgentPod_Shm->cursor_y   = y;
-        g_AgentPod_Shm->last_msg_x = x;
-        g_AgentPod_Shm->last_msg_y = y;
-        InterlockedIncrement((volatile LONG *)&g_AgentPod_Shm->seq);
+        InterlockedExchange(&g_AgentPod_State->cursor_x, x);
+        InterlockedExchange(&g_AgentPod_State->cursor_y, y);
+        InterlockedExchange(&g_AgentPod_State->last_msg_x, x);
+        InterlockedExchange(&g_AgentPod_State->last_msg_y, y);
+        InterlockedIncrement((volatile LONG *)&g_AgentPod_State->seq);
         return TRUE;
     }
     return __sys_SetCursorPos(x, y);
@@ -717,8 +1131,8 @@ _FX BOOL AgentPod_SetCursorPos(int x, int y)
 static DWORD WINAPI AgentPod_GetMessagePos(void)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
-        SHORT x = (SHORT)g_AgentPod_Shm->last_msg_x;
-        SHORT y = (SHORT)g_AgentPod_Shm->last_msg_y;
+        SHORT x = (SHORT)AgentPod_ReadI32(&g_AgentPod_State->last_msg_x);
+        SHORT y = (SHORT)AgentPod_ReadI32(&g_AgentPod_State->last_msg_y);
         return (DWORD)MAKELPARAM((USHORT)x, (USHORT)y);
     }
     return __ap_GetMessagePos();
@@ -727,15 +1141,22 @@ static DWORD WINAPI AgentPod_GetMessagePos(void)
 _FX BOOL AgentPod_ClipCursor(const RECT *lpRect)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
+        ULONG s = AgentPod_ReadU32(&g_AgentPod_State->clip_rect_seq);
+        if (s & 1u)
+            s++;
+        InterlockedExchange((volatile LONG *)&g_AgentPod_State->clip_rect_seq, (LONG)(s + 1));
+        MemoryBarrier();
         if (lpRect) {
-            g_AgentPod_Shm->clip_left      = lpRect->left;
-            g_AgentPod_Shm->clip_top       = lpRect->top;
-            g_AgentPod_Shm->clip_right     = lpRect->right;
-            g_AgentPod_Shm->clip_bottom    = lpRect->bottom;
-            g_AgentPod_Shm->cursor_clipped = 1;
+            g_AgentPod_State->clip_left      = lpRect->left;
+            g_AgentPod_State->clip_top       = lpRect->top;
+            g_AgentPod_State->clip_right     = lpRect->right;
+            g_AgentPod_State->clip_bottom    = lpRect->bottom;
+            g_AgentPod_State->cursor_clipped = 1;
         } else {
-            g_AgentPod_Shm->cursor_clipped = 0;
+            g_AgentPod_State->cursor_clipped = 0;
         }
+        MemoryBarrier();
+        InterlockedExchange((volatile LONG *)&g_AgentPod_State->clip_rect_seq, (LONG)(s + 2));
         return TRUE;
     }
     return __sys_ClipCursor(lpRect);
@@ -744,12 +1165,32 @@ _FX BOOL AgentPod_ClipCursor(const RECT *lpRect)
 static BOOL WINAPI AgentPod_GetClipCursor(LPRECT lpRect)
 {
     if (AgentPod_IsVirtualInputEnabled() && lpRect) {
-        if (g_AgentPod_Shm->cursor_clipped) {
-            lpRect->left   = g_AgentPod_Shm->clip_left;
-            lpRect->top    = g_AgentPod_Shm->clip_top;
-            lpRect->right  = g_AgentPod_Shm->clip_right;
-            lpRect->bottom = g_AgentPod_Shm->clip_bottom;
-            return TRUE;
+        int tries;
+        for (tries = 0; tries < 16; ++tries) {
+            ULONG s1 = AgentPod_ReadU32(&g_AgentPod_State->clip_rect_seq);
+            ULONG clipped;
+            RECT r;
+            ULONG s2;
+
+            if (s1 & 1u) {
+                SwitchToThread();
+                continue;
+            }
+            MemoryBarrier();
+            clipped  = g_AgentPod_State->cursor_clipped;
+            r.left   = g_AgentPod_State->clip_left;
+            r.top    = g_AgentPod_State->clip_top;
+            r.right  = g_AgentPod_State->clip_right;
+            r.bottom = g_AgentPod_State->clip_bottom;
+            MemoryBarrier();
+            s2 = AgentPod_ReadU32(&g_AgentPod_State->clip_rect_seq);
+            if (s1 == s2) {
+                if (clipped) {
+                    *lpRect = r;
+                    return TRUE;
+                }
+                break;
+            }
         }
         if (AgentPod_GetMonitorRect(lpRect))
             return TRUE;
@@ -761,7 +1202,7 @@ static SHORT WINAPI AgentPod_GetKeyState(int nVirtKey)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
         if (nVirtKey >= 0 && nVirtKey < 256) {
-            UCHAR s = g_AgentPod_Shm->key_state[nVirtKey];
+            UCHAR s = g_AgentPod_State->key_state[nVirtKey];
             USHORT res = ((s & 0x80) ? 0x8000u : 0u) | (s & 0x01u);
             return (SHORT)res;
         }
@@ -774,10 +1215,9 @@ static SHORT WINAPI AgentPod_GetAsyncKeyState(int vKey)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
         if (vKey >= 0 && vKey < 256) {
-            UCHAR s = g_AgentPod_Shm->key_state[vKey];
-            UCHAR latched = g_AgentPod_Shm->key_pressed_since[vKey];
-            if (latched)
-                g_AgentPod_Shm->key_pressed_since[vKey] = 0;
+            UCHAR s = g_AgentPod_State->key_state[vKey];
+            /* Atomic read-and-clear prevents lost keypress transitions */
+            char latched = _InterlockedExchange8((volatile char *)&g_AgentPod_State->key_pressed_since[vKey], 0);
             USHORT res = ((s & 0x80) ? 0x8000u : 0u) | (latched ? 0x0001u : 0u);
             return (SHORT)res;
         }
@@ -793,19 +1233,69 @@ static BOOL WINAPI AgentPod_GetKeyboardState(PBYTE lpKeyState)
             SetLastError(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        memcpy(lpKeyState, (const void *)g_AgentPod_Shm->key_state, 256);
+        memcpy(lpKeyState, (const void *)g_AgentPod_State->key_state, 256);
         return TRUE;
     }
     return __ap_GetKeyboardState(lpKeyState);
 }
 
+/* Absorb synthetic hardware keybd_event / mouse_event so sandbox apps never interfere with host OS */
+static VOID WINAPI AgentPod_keybd_event(BYTE bVk, BYTE bScan, DWORD dwFlags, ULONG_PTR dwExtraInfo)
+{
+    (void)bScan;
+    (void)dwExtraInfo;
+    if (AgentPod_IsVirtualInputEnabled()) {
+        if (dwFlags & KEYEVENTF_KEYUP) {
+            _InterlockedExchange8((volatile char *)&g_AgentPod_State->key_state[bVk], 0);
+        } else {
+            _InterlockedExchange8((volatile char *)&g_AgentPod_State->key_state[bVk], (char)0x80);
+            _InterlockedExchange8((volatile char *)&g_AgentPod_State->key_pressed_since[bVk], 1);
+        }
+        InterlockedIncrement((volatile LONG *)&g_AgentPod_State->seq);
+        return;
+    }
+    __ap_keybd_event(bVk, bScan, dwFlags, dwExtraInfo);
+}
+
+static VOID WINAPI AgentPod_mouse_event(DWORD dwFlags, DWORD dx, DWORD dy, DWORD dwData, ULONG_PTR dwExtraInfo)
+{
+    (void)dwData;
+    (void)dwExtraInfo;
+    if (AgentPod_IsVirtualInputEnabled()) {
+        if (dwFlags & MOUSEEVENTF_MOVE) {
+            int cx = AgentPod_ReadI32(&g_AgentPod_State->cursor_x);
+            int cy = AgentPod_ReadI32(&g_AgentPod_State->cursor_y);
+            if (dwFlags & MOUSEEVENTF_ABSOLUTE) {
+                RECT mon;
+                if (AgentPod_GetMonitorRect(&mon)) {
+                    cx = mon.left + (int)(((LONGLONG)dx * (mon.right - mon.left)) / 65535);
+                    cy = mon.top  + (int)(((LONGLONG)dy * (mon.bottom - mon.top)) / 65535);
+                }
+            } else {
+                cx += (int)(LONG)dx;
+                cy += (int)(LONG)dy;
+            }
+            AgentPod_SetCursorPos(cx, cy);
+        }
+        if (dwFlags & MOUSEEVENTF_LEFTDOWN)   _InterlockedExchange8((volatile char *)&g_AgentPod_State->key_state[VK_LBUTTON], (char)0x80);
+        if (dwFlags & MOUSEEVENTF_LEFTUP)     _InterlockedExchange8((volatile char *)&g_AgentPod_State->key_state[VK_LBUTTON], 0);
+        if (dwFlags & MOUSEEVENTF_RIGHTDOWN)  _InterlockedExchange8((volatile char *)&g_AgentPod_State->key_state[VK_RBUTTON], (char)0x80);
+        if (dwFlags & MOUSEEVENTF_RIGHTUP)    _InterlockedExchange8((volatile char *)&g_AgentPod_State->key_state[VK_RBUTTON], 0);
+        if (dwFlags & MOUSEEVENTF_MIDDLEDOWN) _InterlockedExchange8((volatile char *)&g_AgentPod_State->key_state[VK_MBUTTON], (char)0x80);
+        if (dwFlags & MOUSEEVENTF_MIDDLEUP)   _InterlockedExchange8((volatile char *)&g_AgentPod_State->key_state[VK_MBUTTON], 0);
+        InterlockedIncrement((volatile LONG *)&g_AgentPod_State->seq);
+        return;
+    }
+    __ap_mouse_event(dwFlags, dx, dy, dwData, dwExtraInfo);
+}
+
 static HWND WINAPI AgentPod_GetForegroundWindow(void)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
-        HWND fg = (HWND)(ULONG_PTR)g_AgentPod_Shm->fg_hwnd;
+        HWND fg = AgentPod_ReadHwnd(&g_AgentPod_State->fg_hwnd);
         if (fg && __sys_IsWindow(fg))
             return fg;
-        fg = (HWND)(ULONG_PTR)g_AgentPod_Shm->active_hwnd;
+        fg = AgentPod_ReadHwnd(&g_AgentPod_State->active_hwnd);
         if (fg && __sys_IsWindow(fg))
             return fg;
     }
@@ -815,7 +1305,7 @@ static HWND WINAPI AgentPod_GetForegroundWindow(void)
 static HWND WINAPI AgentPod_GetActiveWindow(void)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
-        HWND act = (HWND)(ULONG_PTR)g_AgentPod_Shm->active_hwnd;
+        HWND act = AgentPod_ReadHwnd(&g_AgentPod_State->active_hwnd);
         if (act && __sys_IsWindow(act)) {
             /* Win32 contract: GetActiveWindow returns HWND only if owned by calling thread */
             if (__sys_GetWindowThreadProcessId(act, NULL) == GetCurrentThreadId())
@@ -830,10 +1320,10 @@ static HWND WINAPI AgentPod_GetFocus(void)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
         DWORD tid = GetCurrentThreadId();
-        HWND foc = (HWND)(ULONG_PTR)g_AgentPod_Shm->focus_hwnd;
+        HWND foc = AgentPod_ReadHwnd(&g_AgentPod_State->focus_hwnd);
         if (foc && __sys_IsWindow(foc) && __sys_GetWindowThreadProcessId(foc, NULL) == tid)
             return foc;
-        foc = (HWND)(ULONG_PTR)g_AgentPod_Shm->active_hwnd;
+        foc = AgentPod_ReadHwnd(&g_AgentPod_State->active_hwnd);
         if (foc && __sys_IsWindow(foc) && __sys_GetWindowThreadProcessId(foc, NULL) == tid)
             return foc;
         return NULL;
@@ -845,15 +1335,15 @@ static HWND WINAPI AgentPod_SetFocus(HWND hWnd)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
         DWORD tid = GetCurrentThreadId();
-        HWND prev = (HWND)(ULONG_PTR)g_AgentPod_Shm->focus_hwnd;
+        HWND prev = AgentPod_ReadHwnd(&g_AgentPod_State->focus_hwnd);
 
         if (hWnd && (!__sys_IsWindow(hWnd) || __sys_GetWindowThreadProcessId(hWnd, NULL) != tid)) {
             SetLastError(ERROR_INVALID_WINDOW_HANDLE);
             return NULL;
         }
 
-        g_AgentPod_Shm->focus_hwnd = (ULONG64)(ULONG_PTR)hWnd;
-        InterlockedIncrement((volatile LONG *)&g_AgentPod_Shm->seq);
+        AgentPod_WriteHwnd(&g_AgentPod_State->focus_hwnd, hWnd);
+        InterlockedIncrement((volatile LONG *)&g_AgentPod_State->seq);
 
         if (g_AgentPod_FocusTlsIdx != TLS_OUT_OF_INDEXES &&
             TlsGetValue(g_AgentPod_FocusTlsIdx) == NULL &&
@@ -878,9 +1368,9 @@ _FX BOOL AgentPod_SetForegroundWindow(HWND hWnd)
             SetLastError(ERROR_INVALID_WINDOW_HANDLE);
             return FALSE;
         }
-        g_AgentPod_Shm->fg_hwnd     = (ULONG64)(ULONG_PTR)hWnd;
-        g_AgentPod_Shm->active_hwnd = (ULONG64)(ULONG_PTR)hWnd;
-        InterlockedIncrement((volatile LONG *)&g_AgentPod_Shm->seq);
+        AgentPod_WriteHwnd(&g_AgentPod_State->fg_hwnd, hWnd);
+        AgentPod_WriteHwnd(&g_AgentPod_State->active_hwnd, hWnd);
+        InterlockedIncrement((volatile LONG *)&g_AgentPod_State->seq);
 
         /* Raise Z-order within virtual monitor without stealing OS focus */
         __sys_SetWindowPos(
@@ -894,11 +1384,11 @@ _FX BOOL AgentPod_SetForegroundWindow(HWND hWnd)
 _FX HWND AgentPod_SetActiveWindow(HWND hWnd)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
-        HWND prev = (HWND)(ULONG_PTR)g_AgentPod_Shm->active_hwnd;
+        HWND prev = AgentPod_ReadHwnd(&g_AgentPod_State->active_hwnd);
         if (hWnd && __sys_IsWindow(hWnd)) {
-            g_AgentPod_Shm->active_hwnd = (ULONG64)(ULONG_PTR)hWnd;
-            g_AgentPod_Shm->fg_hwnd     = (ULONG64)(ULONG_PTR)hWnd;
-            InterlockedIncrement((volatile LONG *)&g_AgentPod_Shm->seq);
+            AgentPod_WriteHwnd(&g_AgentPod_State->active_hwnd, hWnd);
+            AgentPod_WriteHwnd(&g_AgentPod_State->fg_hwnd, hWnd);
+            InterlockedIncrement((volatile LONG *)&g_AgentPod_State->seq);
             __sys_SetWindowPos(
                 hWnd, HWND_TOP, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -922,7 +1412,6 @@ _FX BOOL AgentPod_BringWindowToTop(HWND hWnd)
 
 _FX void AgentPod_SwitchToThisWindow(HWND hWnd, BOOL fAlt)
 {
-    (void)fAlt;
     if (AgentPod_IsVirtualInputEnabled()) {
         AgentPod_SetForegroundWindow(hWnd);
         return;
@@ -933,9 +1422,12 @@ _FX void AgentPod_SwitchToThisWindow(HWND hWnd, BOOL fAlt)
 static HWND WINAPI AgentPod_SetCapture(HWND hWnd)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
-        HWND prev = (HWND)(ULONG_PTR)g_AgentPod_Shm->capture_hwnd;
-        g_AgentPod_Shm->capture_hwnd = (ULONG64)(ULONG_PTR)hWnd;
-        InterlockedIncrement((volatile LONG *)&g_AgentPod_Shm->seq);
+        HWND prev = AgentPod_ReadHwnd(&g_AgentPod_State->capture_hwnd);
+        AgentPod_WriteHwnd(&g_AgentPod_State->capture_hwnd, hWnd);
+        InterlockedIncrement((volatile LONG *)&g_AgentPod_State->seq);
+        if (prev && prev != hWnd && __sys_IsWindow(prev) && __sys_SendNotifyMessageW) {
+            __sys_SendNotifyMessageW(prev, WM_CAPTURECHANGED, 0, (LPARAM)hWnd);
+        }
         return (prev && __sys_IsWindow(prev)) ? prev : NULL;
     }
     return __ap_SetCapture(hWnd);
@@ -944,7 +1436,7 @@ static HWND WINAPI AgentPod_SetCapture(HWND hWnd)
 static HWND WINAPI AgentPod_GetCapture(void)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
-        HWND cap = (HWND)(ULONG_PTR)g_AgentPod_Shm->capture_hwnd;
+        HWND cap = AgentPod_ReadHwnd(&g_AgentPod_State->capture_hwnd);
         if (cap && __sys_IsWindow(cap) &&
             __sys_GetWindowThreadProcessId(cap, NULL) == GetCurrentThreadId()) {
             return cap;
@@ -957,11 +1449,14 @@ static HWND WINAPI AgentPod_GetCapture(void)
 static BOOL WINAPI AgentPod_ReleaseCapture(void)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
-        HWND prev = (HWND)(ULONG_PTR)g_AgentPod_Shm->capture_hwnd;
+        HWND prev = AgentPod_ReadHwnd(&g_AgentPod_State->capture_hwnd);
         if (prev && __sys_IsWindow(prev) &&
             __sys_GetWindowThreadProcessId(prev, NULL) == GetCurrentThreadId()) {
-            g_AgentPod_Shm->capture_hwnd = 0;
-            InterlockedIncrement((volatile LONG *)&g_AgentPod_Shm->seq);
+            AgentPod_WriteHwnd(&g_AgentPod_State->capture_hwnd, NULL);
+            InterlockedIncrement((volatile LONG *)&g_AgentPod_State->seq);
+            if (__sys_SendNotifyMessageW) {
+                __sys_SendNotifyMessageW(prev, WM_CAPTURECHANGED, 0, 0);
+            }
         }
         return TRUE;
     }
@@ -969,7 +1464,7 @@ static BOOL WINAPI AgentPod_ReleaseCapture(void)
 }
 
 /*---------------------------------------------------------------------------
- * 3. Pod-Scoped Virtual Clipboard
+ * 3. Pod-Scoped Virtual Clipboard (TOCTOU-free, NUL-safe, UAF-safe, OLE-safe)
  *---------------------------------------------------------------------------*/
 
 _FX BOOL AgentPod_OpenClipboard(HWND hWndNewOwner)
@@ -992,8 +1487,13 @@ _FX BOOL AgentPod_OpenClipboard(HWND hWndNewOwner)
 
 _FX BOOL AgentPod_CloseClipboard(void)
 {
+    ULONG curSeq = 0;
+
     if (!AgentPod_IsVirtualClipEnabled())
         return __sys_CloseClipboard();
+
+    if (g_AgentPod_State)
+        curSeq = AgentPod_ReadU32(&g_AgentPod_State->clip_seq);
 
     if (g_AgentPod_ClipCsInit)
         EnterCriticalSection(&g_AgentPod_ClipCs);
@@ -1001,6 +1501,9 @@ _FX BOOL AgentPod_CloseClipboard(void)
     g_AgentPod_ClipOpen     = FALSE;
     g_AgentPod_ClipOpenHwnd = NULL;
     g_AgentPod_ClipOpenTid  = 0;
+
+    /* Safely sweep only stale HGLOBALs with lock count == 0 */
+    AgentPod_SweepClipCacheLocked(curSeq, FALSE);
 
     if (g_AgentPod_ClipCsInit)
         LeaveCriticalSection(&g_AgentPod_ClipCs);
@@ -1010,15 +1513,27 @@ _FX BOOL AgentPod_CloseClipboard(void)
 
 _FX BOOL AgentPod_EmptyClipboard(void)
 {
+    ULONG newSeq = 0;
+
     if (!AgentPod_IsVirtualClipEnabled())
         return __sys_EmptyClipboard();
 
-    AgentPod_ClipLock();
-    g_AgentPod_Shm->clip_format     = 0;
-    g_AgentPod_Shm->clip_size       = 0;
-    g_AgentPod_Shm->clip_owner_hwnd = (ULONG64)(ULONG_PTR)g_AgentPod_ClipOpenHwnd;
-    InterlockedIncrement((volatile LONG *)&g_AgentPod_Shm->clip_seq);
-    AgentPod_ClipUnlock();
+    if (AgentPod_ClipLock()) {
+        g_AgentPod_State->clip_format = 0;
+        g_AgentPod_State->clip_size   = 0;
+        AgentPod_WriteHwnd(&g_AgentPod_State->clip_owner_hwnd, g_AgentPod_ClipOpenHwnd);
+        newSeq = (ULONG)InterlockedIncrement((volatile LONG *)&g_AgentPod_State->clip_seq);
+        AgentPod_ClipUnlock();
+    }
+
+    if (g_AgentPod_ClipCsInit) {
+        EnterCriticalSection(&g_AgentPod_ClipCs);
+        g_AgentPod_DelayedFormat = 0;
+        g_AgentPod_DelayedOwner  = NULL;
+        AgentPod_SweepClipCacheLocked(newSeq, FALSE);
+        AgentPod_SweepOwnedGlobalsLocked();
+        LeaveCriticalSection(&g_AgentPod_ClipCs);
+    }
 
     return TRUE;
 }
@@ -1026,19 +1541,24 @@ _FX BOOL AgentPod_EmptyClipboard(void)
 _FX HANDLE AgentPod_SetClipboardData(UINT uFormat, HANDLE hMem)
 {
     SIZE_T sz;
+    SIZE_T writeSz;
     void *ptr;
     BOOLEAN isTextFmt;
 
     if (!AgentPod_IsVirtualClipEnabled())
         return __sys_SetClipboardData(uFormat, hMem);
 
-    isTextFmt = (uFormat == CF_UNICODETEXT || uFormat == CF_TEXT || uFormat == CF_OEMTEXT);
+    isTextFmt = (uFormat == CF_UNICODETEXT || uFormat == CF_TEXT || uFormat == CF_OEMTEXT) ? TRUE : FALSE;
 
-    /* OLE / Firefox Delayed Rendering: hMem == NULL means app expects WM_RENDERFORMAT */
+    /* OLE / Firefox Delayed Rendering: defer WM_RENDERFORMAT until GetClipboardData() to avoid deadlock */
     if (!hMem) {
-        if (isTextFmt && g_AgentPod_ClipOpenHwnd && __sys_SendMessageW) {
-            /* Mark pending format; ask owner to render immediately if possible */
-            __sys_SendMessageW(g_AgentPod_ClipOpenHwnd, WM_RENDERFORMAT, (WPARAM)uFormat, 0);
+        if (isTextFmt && g_AgentPod_ClipCsInit) {
+            EnterCriticalSection(&g_AgentPod_ClipCs);
+            if (g_AgentPod_DelayedFormat != CF_UNICODETEXT || uFormat == CF_UNICODETEXT) {
+                g_AgentPod_DelayedFormat = uFormat;
+                g_AgentPod_DelayedOwner  = g_AgentPod_ClipOpenHwnd;
+            }
+            LeaveCriticalSection(&g_AgentPod_ClipCs);
         }
         return NULL;
     }
@@ -1046,108 +1566,242 @@ _FX HANDLE AgentPod_SetClipboardData(UINT uFormat, HANDLE hMem)
     sz = GlobalSize(hMem);
     if (sz == 0)
         return NULL;
-    if (sz > AGENTPOD_CLIP_MAX_BYTES)
-        sz = AGENTPOD_CLIP_MAX_BYTES;
 
     ptr = GlobalLock(hMem);
     if (!ptr)
         return NULL;
 
-    AgentPod_ClipLock();
-    /* Only let text formats write into the Pod clipboard slot if it already holds text,
-     * preventing OlePrivateData / DataObject binary blobs from clobbering text! */
-    if (isTextFmt) {
-        if (g_AgentPod_Shm->clip_format != CF_UNICODETEXT ||
-            uFormat == CF_UNICODETEXT ||
-            g_AgentPod_Shm->clip_size == 0) {
-            memcpy(g_AgentPod_Shm->clip_data, ptr, sz);
-            g_AgentPod_Shm->clip_format     = uFormat;
-            g_AgentPod_Shm->clip_size       = (ULONG)sz;
-            g_AgentPod_Shm->clip_owner_hwnd = (ULONG64)(ULONG_PTR)g_AgentPod_ClipOpenHwnd;
-            InterlockedIncrement((volatile LONG *)&g_AgentPod_Shm->clip_seq);
+    writeSz = sz;
+    if (writeSz > AGENTPOD_CLIP_MAX_BYTES)
+        writeSz = AGENTPOD_CLIP_MAX_BYTES;
+
+    if (AgentPod_ClipLock()) {
+        /* Only let text formats overwrite text; prevent OlePrivateData binary blobs from clobbering text */
+        if (isTextFmt) {
+            if (g_AgentPod_State->clip_format != CF_UNICODETEXT ||
+                uFormat == CF_UNICODETEXT ||
+                g_AgentPod_State->clip_size == 0) {
+
+                if (uFormat == CF_UNICODETEXT) {
+                    /* Guarantee even byte length and NUL WCHAR termination even after truncation */
+                    writeSz &= ~(SIZE_T)1;
+                    if (writeSz < sizeof(WCHAR)) {
+                        g_AgentPod_State->clip_data[0] = 0;
+                        g_AgentPod_State->clip_data[1] = 0;
+                        writeSz = sizeof(WCHAR);
+                    } else {
+                        memcpy(g_AgentPod_State->clip_data, ptr, writeSz);
+                        if (((WCHAR *)g_AgentPod_State->clip_data)[(writeSz / sizeof(WCHAR)) - 1] != L'\0') {
+                            if (writeSz + sizeof(WCHAR) <= AGENTPOD_CLIP_MAX_BYTES) {
+                                g_AgentPod_State->clip_data[writeSz]     = 0;
+                                g_AgentPod_State->clip_data[writeSz + 1] = 0;
+                                writeSz += sizeof(WCHAR);
+                            } else {
+                                g_AgentPod_State->clip_data[writeSz - 2] = 0;
+                                g_AgentPod_State->clip_data[writeSz - 1] = 0;
+                            }
+                        }
+                    }
+                } else {
+                    /* CF_TEXT / CF_OEMTEXT: guarantee NUL byte termination even after truncation */
+                    memcpy(g_AgentPod_State->clip_data, ptr, writeSz);
+                    if (g_AgentPod_State->clip_data[writeSz - 1] != '\0') {
+                        if (writeSz + 1 <= AGENTPOD_CLIP_MAX_BYTES) {
+                            g_AgentPod_State->clip_data[writeSz] = '\0';
+                            writeSz += 1;
+                        } else {
+                            g_AgentPod_State->clip_data[writeSz - 1] = '\0';
+                        }
+                    }
+                }
+
+                g_AgentPod_State->clip_format = uFormat;
+                g_AgentPod_State->clip_size   = (ULONG)writeSz;
+                AgentPod_WriteHwnd(&g_AgentPod_State->clip_owner_hwnd, g_AgentPod_ClipOpenHwnd);
+                InterlockedIncrement((volatile LONG *)&g_AgentPod_State->clip_seq);
+            }
+        } else if (g_AgentPod_State->clip_size == 0 && (uFormat == CF_DIB || uFormat == CF_DIBV5)) {
+            memcpy(g_AgentPod_State->clip_data, ptr, writeSz);
+            g_AgentPod_State->clip_format = uFormat;
+            g_AgentPod_State->clip_size   = (ULONG)writeSz;
+            AgentPod_WriteHwnd(&g_AgentPod_State->clip_owner_hwnd, g_AgentPod_ClipOpenHwnd);
+            InterlockedIncrement((volatile LONG *)&g_AgentPod_State->clip_seq);
         }
-    } else if (g_AgentPod_Shm->clip_size == 0 && (uFormat == CF_DIB || uFormat == CF_DIBV5)) {
-        memcpy(g_AgentPod_Shm->clip_data, ptr, sz);
-        g_AgentPod_Shm->clip_format     = uFormat;
-        g_AgentPod_Shm->clip_size       = (ULONG)sz;
-        g_AgentPod_Shm->clip_owner_hwnd = (ULONG64)(ULONG_PTR)g_AgentPod_ClipOpenHwnd;
-        InterlockedIncrement((volatile LONG *)&g_AgentPod_Shm->clip_seq);
+        AgentPod_ClipUnlock();
     }
-    AgentPod_ClipUnlock();
 
     GlobalUnlock(hMem);
+
+    /* Clear any fulfilled delayed format and track caller's hMem for deferred cleanup */
+    if (isTextFmt && g_AgentPod_ClipCsInit) {
+        EnterCriticalSection(&g_AgentPod_ClipCs);
+        if (g_AgentPod_DelayedFormat == uFormat) {
+            g_AgentPod_DelayedFormat = 0;
+            g_AgentPod_DelayedOwner  = NULL;
+        }
+        LeaveCriticalSection(&g_AgentPod_ClipCs);
+    }
+    AgentPod_TrackOwnedGlobal((HGLOBAL)hMem);
     return hMem;
+}
+
+static void AgentPod_FlushDelayedRenderIfNeeded(UINT requestedFmt)
+{
+    UINT delayedFmt = 0;
+    HWND delayedOwner = NULL;
+
+    if (!g_AgentPod_ClipCsInit || !__sys_SendMessageW)
+        return;
+
+    EnterCriticalSection(&g_AgentPod_ClipCs);
+    if (g_AgentPod_DelayedFormat != 0 && g_AgentPod_DelayedOwner != NULL) {
+        if (g_AgentPod_DelayedFormat == requestedFmt ||
+            ((requestedFmt == CF_UNICODETEXT || requestedFmt == CF_TEXT || requestedFmt == CF_OEMTEXT) &&
+             (g_AgentPod_DelayedFormat == CF_UNICODETEXT || g_AgentPod_DelayedFormat == CF_TEXT || g_AgentPod_DelayedFormat == CF_OEMTEXT))) {
+            delayedFmt   = g_AgentPod_DelayedFormat;
+            delayedOwner = g_AgentPod_DelayedOwner;
+            g_AgentPod_DelayedFormat = 0;
+            g_AgentPod_DelayedOwner  = NULL;
+        }
+    }
+    LeaveCriticalSection(&g_AgentPod_ClipCs);
+
+    if (delayedFmt && delayedOwner && __sys_IsWindow && __sys_IsWindow(delayedOwner)) {
+        if (InterlockedCompareExchange(&g_AgentPod_InRenderFormat, 1, 0) == 0) {
+            __sys_SendMessageW(delayedOwner, WM_RENDERFORMAT, (WPARAM)delayedFmt, 0);
+            InterlockedExchange(&g_AgentPod_InRenderFormat, 0);
+        }
+    }
 }
 
 _FX HANDLE AgentPod_GetClipboardData(UINT uFormat)
 {
     HGLOBAL hRet = NULL;
-    UINT storedFmt;
-    ULONG storedSize;
+    HGLOBAL cached = NULL;
+    UINT storedFmt = 0;
+    ULONG storedSize = 0;
+    ULONG storedSeq = 0;
+    UCHAR *localBuf = NULL;
 
     if (!AgentPod_IsVirtualClipEnabled())
         return __sys_GetClipboardData(uFormat);
 
-    AgentPod_ClipLock();
-    storedFmt  = g_AgentPod_Shm->clip_format;
-    storedSize = g_AgentPod_Shm->clip_size;
+    /* Lazily realize OLE delayed-rendered clipboard content before snapshotting SHM */
+    AgentPod_FlushDelayedRenderIfNeeded(uFormat);
+
+    /* Copy SHM clipboard payload to a local buffer under lock to eliminate TOCTOU races */
+    if (!AgentPod_ClipLock())
+        return NULL;
+
+    storedFmt  = g_AgentPod_State->clip_format;
+    storedSize = g_AgentPod_State->clip_size;
+    storedSeq  = AgentPod_ReadU32(&g_AgentPod_State->clip_seq);
 
     if (storedSize > 0 && storedSize <= AGENTPOD_CLIP_MAX_BYTES) {
-        if (uFormat == storedFmt) {
-            hRet = GlobalAlloc(GMEM_MOVEABLE, storedSize);
-            if (hRet) {
-                void *dst = GlobalLock(hRet);
-                if (dst) {
-                    memcpy(dst, g_AgentPod_Shm->clip_data, storedSize);
-                    GlobalUnlock(hRet);
-                }
-            }
-        } else if (uFormat == CF_UNICODETEXT && (storedFmt == CF_TEXT || storedFmt == CF_OEMTEXT)) {
-            UINT cp = (storedFmt == CF_OEMTEXT) ? CP_OEMCP : CP_ACP;
-            int wlen = MultiByteToWideChar(cp, 0, (const char *)g_AgentPod_Shm->clip_data, (int)storedSize, NULL, 0);
-            if (wlen > 0) {
-                hRet = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)(wlen + 1) * sizeof(WCHAR));
-                if (hRet) {
-                    WCHAR *dst = (WCHAR *)GlobalLock(hRet);
-                    if (dst) {
-                        int n = MultiByteToWideChar(cp, 0, (const char *)g_AgentPod_Shm->clip_data, (int)storedSize, dst, wlen);
-                        dst[n] = L'\0';
-                        GlobalUnlock(hRet);
-                    }
-                }
-            }
-        } else if ((uFormat == CF_TEXT || uFormat == CF_OEMTEXT) && storedFmt == CF_UNICODETEXT) {
-            UINT cp = (uFormat == CF_OEMTEXT) ? CP_OEMCP : CP_ACP;
-            int wchars = (int)(storedSize / sizeof(WCHAR));
-            int alen = WideCharToMultiByte(cp, 0, (const WCHAR *)g_AgentPod_Shm->clip_data, wchars, NULL, 0, NULL, NULL);
-            if (alen > 0) {
-                hRet = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)(alen + 1));
-                if (hRet) {
-                    char *dst = (char *)GlobalLock(hRet);
-                    if (dst) {
-                        int n = WideCharToMultiByte(cp, 0, (const WCHAR *)g_AgentPod_Shm->clip_data, wchars, dst, alen, NULL, NULL);
-                        dst[n] = '\0';
-                        GlobalUnlock(hRet);
-                    }
-                }
+        cached = AgentPod_LookupClipCache(storedSeq, uFormat);
+        if (!cached) {
+            localBuf = (UCHAR *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)storedSize + 4);
+            if (localBuf) {
+                memcpy(localBuf, g_AgentPod_State->clip_data, storedSize);
+                localBuf[storedSize]     = 0;
+                localBuf[storedSize + 1] = 0;
+                localBuf[storedSize + 2] = 0;
+                localBuf[storedSize + 3] = 0;
             }
         }
     }
     AgentPod_ClipUnlock();
 
-    return AgentPod_TrackClipGlobal(hRet);
+    if (cached)
+        return cached;
+
+    if (!localBuf)
+        return NULL;
+
+    /* Perform format matching / codepage conversion completely lock-free on our local snapshot */
+    if (uFormat == storedFmt) {
+        SIZE_T allocSz = storedSize;
+        if (uFormat == CF_UNICODETEXT && (allocSz < 2 || ((WCHAR *)localBuf)[(allocSz / 2) - 1] != L'\0')) {
+            allocSz = (allocSz & ~(SIZE_T)1) + sizeof(WCHAR);
+        } else if ((uFormat == CF_TEXT || uFormat == CF_OEMTEXT) && localBuf[allocSz - 1] != '\0') {
+            allocSz += 1;
+        }
+        hRet = GlobalAlloc(GMEM_MOVEABLE, allocSz);
+        if (hRet) {
+            void *dst = GlobalLock(hRet);
+            if (dst) {
+                memcpy(dst, localBuf, allocSz);
+                GlobalUnlock(hRet);
+            } else {
+                GlobalFree(hRet);
+                hRet = NULL;
+            }
+        }
+    } else if (uFormat == CF_UNICODETEXT && (storedFmt == CF_TEXT || storedFmt == CF_OEMTEXT)) {
+        UINT cp = (storedFmt == CF_OEMTEXT) ? CP_OEMCP : CP_ACP;
+        int wlen = MultiByteToWideChar(cp, 0, (const char *)localBuf, (int)storedSize, NULL, 0);
+        if (wlen > 0) {
+            hRet = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)(wlen + 1) * sizeof(WCHAR));
+            if (hRet) {
+                WCHAR *dst = (WCHAR *)GlobalLock(hRet);
+                if (dst) {
+                    int n = MultiByteToWideChar(cp, 0, (const char *)localBuf, (int)storedSize, dst, wlen);
+                    dst[n] = L'\0';
+                    GlobalUnlock(hRet);
+                } else {
+                    GlobalFree(hRet);
+                    hRet = NULL;
+                }
+            }
+        }
+    } else if ((uFormat == CF_TEXT || uFormat == CF_OEMTEXT) && storedFmt == CF_UNICODETEXT) {
+        UINT cp = (uFormat == CF_OEMTEXT) ? CP_OEMCP : CP_ACP;
+        int wchars = (int)(storedSize / sizeof(WCHAR));
+        int alen = WideCharToMultiByte(cp, 0, (const WCHAR *)localBuf, wchars, NULL, 0, NULL, NULL);
+        if (alen > 0) {
+            hRet = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)(alen + 1));
+            if (hRet) {
+                char *dst = (char *)GlobalLock(hRet);
+                if (dst) {
+                    int n = WideCharToMultiByte(cp, 0, (const WCHAR *)localBuf, wchars, dst, alen, NULL, NULL);
+                    dst[n] = '\0';
+                    GlobalUnlock(hRet);
+                } else {
+                    GlobalFree(hRet);
+                    hRet = NULL;
+                }
+            }
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, localBuf);
+    return AgentPod_StoreClipCache(storedSeq, uFormat, hRet);
 }
 
 static BOOL WINAPI AgentPod_IsClipboardFormatAvailable(UINT format)
 {
     UINT storedFmt;
     ULONG storedSize;
+    UINT delayedFmt = 0;
 
     if (!AgentPod_IsVirtualClipEnabled())
         return __ap_IsClipboardFormatAvailable(format);
 
-    storedFmt  = g_AgentPod_Shm->clip_format;
-    storedSize = g_AgentPod_Shm->clip_size;
+    if (g_AgentPod_ClipCsInit) {
+        EnterCriticalSection(&g_AgentPod_ClipCs);
+        delayedFmt = g_AgentPod_DelayedFormat;
+        LeaveCriticalSection(&g_AgentPod_ClipCs);
+    }
+    if (delayedFmt != 0) {
+        if (format == delayedFmt)
+            return TRUE;
+        if ((format == CF_UNICODETEXT || format == CF_TEXT || format == CF_OEMTEXT) &&
+            (delayedFmt == CF_UNICODETEXT || delayedFmt == CF_TEXT || delayedFmt == CF_OEMTEXT))
+            return TRUE;
+    }
+
+    storedFmt  = AgentPod_ReadU32(&g_AgentPod_State->clip_format);
+    storedSize = AgentPod_ReadU32(&g_AgentPod_State->clip_size);
     if (storedSize == 0)
         return FALSE;
 
@@ -1164,21 +1818,28 @@ static BOOL WINAPI AgentPod_IsClipboardFormatAvailable(UINT format)
 static DWORD WINAPI AgentPod_GetClipboardSequenceNumber(void)
 {
     if (AgentPod_IsVirtualClipEnabled())
-        return (DWORD)g_AgentPod_Shm->clip_seq;
+        return (DWORD)AgentPod_ReadU32(&g_AgentPod_State->clip_seq);
     return __ap_GetClipboardSequenceNumber();
 }
 
 static HWND WINAPI AgentPod_GetOpenClipboardWindow(void)
 {
-    if (AgentPod_IsVirtualClipEnabled())
-        return g_AgentPod_ClipOpen ? g_AgentPod_ClipOpenHwnd : NULL;
+    if (AgentPod_IsVirtualClipEnabled()) {
+        HWND openHwnd = NULL;
+        if (g_AgentPod_ClipCsInit) {
+            EnterCriticalSection(&g_AgentPod_ClipCs);
+            openHwnd = g_AgentPod_ClipOpen ? g_AgentPod_ClipOpenHwnd : NULL;
+            LeaveCriticalSection(&g_AgentPod_ClipCs);
+        }
+        return openHwnd;
+    }
     return __ap_GetOpenClipboardWindow();
 }
 
 static HWND WINAPI AgentPod_GetClipboardOwner(void)
 {
     if (AgentPod_IsVirtualClipEnabled())
-        return (HWND)(ULONG_PTR)g_AgentPod_Shm->clip_owner_hwnd;
+        return AgentPod_ReadHwnd(&g_AgentPod_State->clip_owner_hwnd);
     return __ap_GetClipboardOwner();
 }
 
@@ -1190,10 +1851,17 @@ static UINT WINAPI AgentPod_EnumClipboardFormats(UINT format)
     if (!AgentPod_IsVirtualClipEnabled())
         return __ap_EnumClipboardFormats(format);
 
-    storedFmt  = g_AgentPod_Shm->clip_format;
-    storedSize = g_AgentPod_Shm->clip_size;
-    if (storedSize == 0)
-        return 0;
+    storedFmt  = AgentPod_ReadU32(&g_AgentPod_State->clip_format);
+    storedSize = AgentPod_ReadU32(&g_AgentPod_State->clip_size);
+    if (storedSize == 0) {
+        if (g_AgentPod_ClipCsInit) {
+            EnterCriticalSection(&g_AgentPod_ClipCs);
+            storedFmt = g_AgentPod_DelayedFormat;
+            LeaveCriticalSection(&g_AgentPod_ClipCs);
+        }
+        if (storedFmt == 0)
+            return 0;
+    }
 
     if (format == 0)
         return storedFmt;
@@ -1207,7 +1875,7 @@ static UINT WINAPI AgentPod_EnumClipboardFormats(UINT format)
 }
 
 /*---------------------------------------------------------------------------
- * Module Initialization
+ * Module Initialization & Shutdown
  *---------------------------------------------------------------------------*/
 
 static BOOLEAN AgentPod_IsAlreadyHooked(void *addr, void **table, ULONG *count, ULONG maxCount)
@@ -1235,6 +1903,28 @@ static BOOLEAN AgentPod_IsAlreadyHooked(void *addr, void **table, ULONG *count, 
         }                                                                       \
     } while (0)
 
+/* Hook AND synchronize Sandboxie's internal __sys_<proc> trampoline so gui.c never re-enters AgentPod hooks */
+#define AGENTPOD_HOOK_SYNC_SYS(proc)                                            \
+    do {                                                                        \
+        AGENTPOD_HOOK(proc);                                                    \
+        if (__ap_##proc) {                                                      \
+            *(ULONG_PTR *)&__sys_##proc = (ULONG_PTR)__ap_##proc;               \
+        }                                                                       \
+    } while (0)
+
+/* Direct fallback hook when guimisc.c skipped hooking under !Gui_UseProxyService or Gui_OpenAllWinClasses */
+#define AGENTPOD_HOOK_FALLBACK_SYS(proc)                                        \
+    do {                                                                        \
+        void *_orig = (void *)__sys_##proc;                                     \
+        if (!_orig) _orig = GetProcAddress(module, #proc);                      \
+        if (_orig && !AgentPod_IsAlreadyHooked(_orig, hookedAddrs, &hookedCount, 64)) { \
+            void *_tramp = SbieDll_Hook(#proc, _orig, AgentPod_##proc, module); \
+            if (_tramp) {                                                       \
+                *(ULONG_PTR *)&__sys_##proc = (ULONG_PTR)_tramp;                \
+            }                                                                   \
+        }                                                                       \
+    } while (0)
+
 _FX BOOLEAN Gui_InitAgentPod(HMODULE module)
 {
     WCHAR rectBuf[128];
@@ -1249,6 +1939,10 @@ _FX BOOLEAN Gui_InitAgentPod(HMODULE module)
     if (!SbieApi_QueryConfBool(NULL, L"AgentPod", FALSE))
         return TRUE;
 
+    /* Idempotent InitOnce guard so repeated calls never leak handles/CS/TLS */
+    if (InterlockedCompareExchange(&g_AgentPod_InitOnce, 1, 0) != 0)
+        return TRUE;
+
     g_AgentPod_HideTaskbar = SbieApi_QueryConfBool(NULL, L"AgentPodHideTaskbar", FALSE);
 
     rectBuf[0] = L'\0';
@@ -1261,22 +1955,32 @@ _FX BOOLEAN Gui_InitAgentPod(HMODULE module)
     g_AgentPod_FocusTlsIdx = TlsAlloc();
 
     if (!AgentPod_InitSharedMemory()) {
-        /* Failed to open/create SHM: stay safely disabled rather than crashing app */
+        /* Failed to open/create SHM: clean up CS/TLS and stay safely disabled */
+        if (g_AgentPod_FocusTlsIdx != TLS_OUT_OF_INDEXES) {
+            TlsFree(g_AgentPod_FocusTlsIdx);
+            g_AgentPod_FocusTlsIdx = TLS_OUT_OF_INDEXES;
+        }
+        DeleteCriticalSection(&g_AgentPod_ClipCs);
+        g_AgentPod_ClipCsInit = FALSE;
         return TRUE;
     }
 
-    /* Install User32 hooks not already hooked by gui.c / guimisc.c */
-    AGENTPOD_HOOK(ShowWindow);
-    AGENTPOD_HOOK(GetCursorPos);
+    /* Install User32 hooks & synchronize the 8 __sys_* trampolines imported by gui.c */
+    AGENTPOD_HOOK_SYNC_SYS(ShowWindow);
+    AGENTPOD_HOOK(SetWindowPlacement);
+    AGENTPOD_HOOK(DeferWindowPos);
+    AGENTPOD_HOOK_SYNC_SYS(GetCursorPos);
     AGENTPOD_HOOK(GetPhysicalCursorPos);
     AGENTPOD_HOOK(GetMessagePos);
-    AGENTPOD_HOOK(GetClipCursor);
+    AGENTPOD_HOOK_SYNC_SYS(GetClipCursor);
     AGENTPOD_HOOK(GetKeyState);
     AGENTPOD_HOOK(GetAsyncKeyState);
     AGENTPOD_HOOK(GetKeyboardState);
-    AGENTPOD_HOOK(GetForegroundWindow);
+    AGENTPOD_HOOK(keybd_event);
+    AGENTPOD_HOOK(mouse_event);
+    AGENTPOD_HOOK_SYNC_SYS(GetForegroundWindow);
     AGENTPOD_HOOK(GetActiveWindow);
-    AGENTPOD_HOOK(GetFocus);
+    AGENTPOD_HOOK_SYNC_SYS(GetFocus);
     AGENTPOD_HOOK(SetFocus);
     AGENTPOD_HOOK(SetCapture);
     AGENTPOD_HOOK(GetCapture);
@@ -1288,11 +1992,81 @@ _FX BOOLEAN Gui_InitAgentPod(HMODULE module)
     AGENTPOD_HOOK(SystemParametersInfoA);
     AGENTPOD_HOOK(SystemParametersInfoW);
     AGENTPOD_HOOK(IsClipboardFormatAvailable);
-    AGENTPOD_HOOK(GetClipboardSequenceNumber);
-    AGENTPOD_HOOK(GetOpenClipboardWindow);
-    AGENTPOD_HOOK(GetClipboardOwner);
+    AGENTPOD_HOOK_SYNC_SYS(GetClipboardSequenceNumber);
+    AGENTPOD_HOOK_SYNC_SYS(GetOpenClipboardWindow);
+    AGENTPOD_HOOK_SYNC_SYS(GetClipboardOwner);
     AGENTPOD_HOOK(EnumClipboardFormats);
 
-    g_AgentPod_Enabled = TRUE;
+    /* Prevent half-hook split-brain when Gui_UseProxyService == FALSE or OpenWinClass=* */
+    if (!Gui_UseProxyService) {
+        AGENTPOD_HOOK_FALLBACK_SYS(OpenClipboard);
+        AGENTPOD_HOOK_FALLBACK_SYS(CloseClipboard);
+        AGENTPOD_HOOK_FALLBACK_SYS(EmptyClipboard);
+        AGENTPOD_HOOK_FALLBACK_SYS(SetClipboardData);
+        AGENTPOD_HOOK_FALLBACK_SYS(GetClipboardData);
+        AGENTPOD_HOOK_FALLBACK_SYS(MonitorFromWindow);
+    }
+    if (Gui_OpenAllWinClasses) {
+        AGENTPOD_HOOK_FALLBACK_SYS(SetCursorPos);
+        AGENTPOD_HOOK_FALLBACK_SYS(ClipCursor);
+        AGENTPOD_HOOK_FALLBACK_SYS(SetForegroundWindow);
+        AGENTPOD_HOOK_FALLBACK_SYS(SetActiveWindow);
+        AGENTPOD_HOOK_FALLBACK_SYS(BringWindowToTop);
+        AGENTPOD_HOOK_FALLBACK_SYS(SwitchToThisWindow);
+        AGENTPOD_HOOK_FALLBACK_SYS(MonitorFromWindow);
+    }
+
+    MemoryBarrier();
+    InterlockedExchange(&g_AgentPod_Enabled, 1);
     return TRUE;
+}
+
+_FX void AgentPod_Shutdown(BOOLEAN processTerminating)
+{
+    if (InterlockedExchange(&g_AgentPod_Enabled, 0) == 0)
+        return;
+
+    /* During ExitProcess (lpReserved != NULL), let the OS reclaim views & handles atomically
+     * so no terminating sibling thread can race on an unmapped SHM page. */
+    if (processTerminating)
+        return;
+
+    if (g_AgentPod_ClipCsInit) {
+        EnterCriticalSection(&g_AgentPod_ClipCs);
+        AgentPod_SweepClipCacheLocked(0, TRUE);
+        AgentPod_SweepOwnedGlobalsLocked();
+        LeaveCriticalSection(&g_AgentPod_ClipCs);
+    }
+
+    if (g_AgentPod_ClipMutex) {
+        CloseHandle(g_AgentPod_ClipMutex);
+        g_AgentPod_ClipMutex = NULL;
+    }
+
+    if (g_AgentPod_State) {
+        UnmapViewOfFile(g_AgentPod_State);
+        g_AgentPod_State = NULL;
+    }
+    if (g_AgentPod_StateHandle) {
+        CloseHandle(g_AgentPod_StateHandle);
+        g_AgentPod_StateHandle = NULL;
+    }
+
+    if (g_AgentPod_Cfg && g_AgentPod_Cfg != &g_AgentPod_LocalCfg) {
+        UnmapViewOfFile(g_AgentPod_Cfg);
+    }
+    g_AgentPod_Cfg = NULL;
+    if (g_AgentPod_CfgHandle) {
+        CloseHandle(g_AgentPod_CfgHandle);
+        g_AgentPod_CfgHandle = NULL;
+    }
+
+    if (g_AgentPod_FocusTlsIdx != TLS_OUT_OF_INDEXES) {
+        TlsFree(g_AgentPod_FocusTlsIdx);
+        g_AgentPod_FocusTlsIdx = TLS_OUT_OF_INDEXES;
+    }
+    if (g_AgentPod_ClipCsInit) {
+        DeleteCriticalSection(&g_AgentPod_ClipCs);
+        g_AgentPod_ClipCsInit = FALSE;
+    }
 }

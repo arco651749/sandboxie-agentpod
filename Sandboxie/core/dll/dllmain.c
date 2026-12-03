@@ -207,6 +207,10 @@ _FX BOOL WINAPI DllMain(
 
             File_DoAutoRecover(TRUE);
             Gui_ResetClipCursor();
+            {
+                extern void AgentPod_Shutdown(BOOLEAN processTerminating);
+                AgentPod_Shutdown(lpReserved != NULL ? TRUE : FALSE);
+            }
         }
 
         if(!SbieApi_data && SbieApi_DeviceHandle != INVALID_HANDLE_VALUE)
