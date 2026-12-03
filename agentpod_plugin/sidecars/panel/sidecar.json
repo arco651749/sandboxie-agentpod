@@ -1,0 +1,18 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "AgentPod",
+  "description": "多 Agent 沙盒工作站側邊欄：即時監控與切換多個獨立 Pod、人機無縫接管滑鼠與鍵盤、凍結截圖標註並傳送給 AI 討論。",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "AgentPod",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "AgentPod"
+      }
+    ]
+  }
+}

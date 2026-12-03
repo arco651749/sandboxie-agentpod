@@ -3,6 +3,7 @@ param(
     [string]$InstallDir = "C:\Program Files\Sandboxie-Plus",
     [string]$BuiltDll = "D:\AntiGravity\sandboxie-plus\Sandboxie\Bin\x64\SbieRelease\SbieDll.dll",
     [string]$IniPath = "C:\Windows\Sandboxie.ini",
+    [string]$WorkRoot = "D:\AgentPod_Work",
     [int]$PodCount = 8
 )
 
@@ -16,6 +17,7 @@ if (-not $isAdmin) {
         "-InstallDir", "`"$InstallDir`"",
         "-BuiltDll", "`"$BuiltDll`"",
         "-IniPath", "`"$IniPath`"",
+        "-WorkRoot", "`"$WorkRoot`"",
         "-PodCount", "$PodCount"
     )
     if ($Restore) { $argList += "-Restore" }
@@ -77,19 +79,24 @@ if ($Restore) {
     $sb = New-Object System.Text.StringBuilder
     for ($i = 1; $i -le $PodCount; $i++) {
         $box = "AgentPod_$i"
+        $podWorkDir = Join-Path $WorkRoot $box
+        if (-not (Test-Path $podWorkDir)) {
+            New-Item -ItemType Directory -Path $podWorkDir -Force | Out-Null
+        }
         [void]$sb.AppendLine("")
         [void]$sb.AppendLine("[$box]")
         [void]$sb.AppendLine("Enabled=y")
         [void]$sb.AppendLine("ConfigLevel=10")
         [void]$sb.AppendLine("AgentPod=y")
         [void]$sb.AppendLine("HideMessage=2189")
+        [void]$sb.AppendLine("OpenFilePath=$podWorkDir\*")
         [void]$sb.AppendLine("OpenIpcPath=*\BaseNamedObjects*\SbieAgentPod_$box")
         [void]$sb.AppendLine("Template=AutoRecoverIgnore")
         [void]$sb.AppendLine("Template=LingerPrograms")
         [void]$sb.AppendLine("Template=SkipHook")
     }
     Set-Content -Path $IniPath -Value ($iniContent.TrimEnd() + "`r`n" + $sb.ToString().TrimStart()) -Encoding Unicode
-    Write-Host "[3/4] Provisioned $PodCount AgentPod boxes (AgentPod_1..AgentPod_$PodCount) in $IniPath (with HideMessage=2189)"
+    Write-Host "[3/4] Provisioned $PodCount AgentPod boxes (AgentPod_1..AgentPod_$PodCount) with OpenFilePath=$WorkRoot\<Box>\*"
 }
 
 Write-Host "[4/4] Starting SbieSvc and reloading configuration..."

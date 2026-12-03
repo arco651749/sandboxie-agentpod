@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "agentpod": {
+      "command": "python.exe",
+      "args": ["-X", "utf8", "-m", "agentpod.mcp_server"],
+      "cwd": "D:/AntiGravity/sandboxie-plus",
+      "env": {
+        "AGENTPOD_URL": "http://127.0.0.1:48380",
+        "PYTHONPATH": "D:/AntiGravity/sandboxie-plus"
+      }
+    }
+  }
+}

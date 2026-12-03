@@ -69,6 +69,7 @@ from .shm import (
 
 START_EXE = r"C:\Program Files\Sandboxie-Plus\Start.exe"
 DEFAULT_CHROME_EXE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+DEFAULT_WORK_ROOT = os.environ.get("AGENTPOD_WORK_ROOT", r"D:\AgentPod_Work")
 
 SRCCOPY = 0x00CC0020
 CAPTUREBLT = 0x40000000
@@ -112,7 +113,31 @@ class AgentPod:
         self._lock = threading.RLock()
         self._uia_refs: dict[str, dict] = {}
         self._hidden_hwnds: set[int] = set()
+        self._drag_target_hwnd: int = 0
+        self.human_locked: bool = False
+        self.last_human_input_ts: float = 0.0
+        self.work_dir = os.path.join(DEFAULT_WORK_ROOT, box_name)
+        os.makedirs(self.work_dir, exist_ok=True)
+        user = os.environ.get("USERNAME", "")
+        self.sandbox_root = rf"C:\Sandbox\{user}\{box_name}" if user else ""
         self.shm_plane = PodSharedMemory(box_name, mon_rect=slot.rect(), hide_taskbar=False)
+
+    def _check_actor(self, source: str = "agent"):
+        """Per-Pod human priority arbiter: pausing THIS Pod never blocks any other Pod."""
+        if source == "human":
+            self.last_human_input_ts = time.time()
+            return
+        if self.human_locked:
+            raise RuntimeError(f"PAUSED_BY_HUMAN: Pod {self.pod_id} is manually locked for human takeover in Sidecar.")
+        if (time.time() - self.last_human_input_ts) < 3.0:
+            raise RuntimeError(f"PAUSED_BY_HUMAN: Human interacted with Pod {self.pod_id} <3s ago; AI yielding.")
+
+    def set_human_lock(self, locked: bool) -> dict:
+        with self._lock:
+            self.human_locked = bool(locked)
+            if not locked:
+                self.last_human_input_ts = 0.0
+            return {"ok": True, "pod_id": self.pod_id, "human_locked": self.human_locked}
 
     @property
     def shm(self):
@@ -127,6 +152,10 @@ class AgentPod:
                 "pod_id": self.pod_id,
                 "box_name": self.box_name,
                 "slot": self.slot.to_dict(),
+                "work_dir": self.work_dir,
+                "sandbox_root": self.sandbox_root,
+                "human_locked": self.human_locked,
+                "human_active": self.human_locked or ((time.time() - self.last_human_input_ts) < 3.0),
                 "created_at": self.created_at,
                 "window_count": len(wins),
                 "fg_hwnd": hex(int(self.shm.fg_hwnd)),
@@ -418,8 +447,10 @@ class AgentPod:
         double: bool = False,
         hwnd: int | str | None = None,
         coord_space: str = "pod",
+        source: str = "agent",
     ) -> dict:
         with self._lock:
+            self._check_actor(source)
             attach_input_desktop()
             explicit = int(hwnd, 0) if isinstance(hwnd, str) else hwnd
             sx, sy = self._to_screen_coords(u, v, explicit, coord_space)
@@ -458,13 +489,92 @@ class AgentPod:
 
             return {"ok": True, "root": hex(root), "target": hex(target), "screen": [sx, sy], "client": [cx, cy]}
 
-    def move(self, u: float, v: float, hwnd: int | str | None = None, coord_space: str = "pod") -> dict:
+    def mouse_down(
+        self,
+        u: float,
+        v: float,
+        button: str = "left",
+        hwnd: int | str | None = None,
+        coord_space: str = "pod",
+        source: str = "agent",
+    ) -> dict:
         with self._lock:
+            self._check_actor(source)
             attach_input_desktop()
             explicit = int(hwnd, 0) if isinstance(hwnd, str) else hwnd
             sx, sy = self._to_screen_coords(u, v, explicit, coord_space)
             self._update_cursor_shm(sx, sy)
             root, target, cx, cy = self._hit_test_pod_window(sx, sy, explicit)
+            self.focus_window(root, target)
+            self._drag_target_hwnd = target
+
+            if button == "right":
+                vk, msg_down, mk = VK_RBUTTON, WM_RBUTTONDOWN, MK_RBUTTON
+            elif button == "middle":
+                vk, msg_down, mk = VK_MBUTTON, WM_MBUTTONDOWN, MK_MBUTTON
+            else:
+                vk, msg_down, mk = VK_LBUTTON, WM_LBUTTONDOWN, MK_LBUTTON
+
+            client_lp = make_lparam(cx, cy)
+            user32.PostMessageW(target, WM_NCHITTEST, 0, make_lparam(sx, sy))
+            user32.PostMessageW(target, WM_SETCURSOR, target, make_lparam(1, WM_MOUSEMOVE))
+            user32.PostMessageW(target, WM_MOUSEMOVE, 0, client_lp)
+            user32.PostMessageW(target, WM_MOUSEACTIVATE, root, make_lparam(1, msg_down))
+            self.shm_plane.set_vk(vk, True)
+            user32.PostMessageW(target, msg_down, mk, client_lp)
+            return {"ok": True, "root": hex(root), "target": hex(target), "screen": [sx, sy]}
+
+    def mouse_up(
+        self,
+        u: float,
+        v: float,
+        button: str = "left",
+        hwnd: int | str | None = None,
+        coord_space: str = "pod",
+        source: str = "agent",
+    ) -> dict:
+        with self._lock:
+            self._check_actor(source)
+            attach_input_desktop()
+            explicit = int(hwnd, 0) if isinstance(hwnd, str) else hwnd
+            sx, sy = self._to_screen_coords(u, v, explicit, coord_space)
+            self._update_cursor_shm(sx, sy)
+
+            if self._drag_target_hwnd and user32.IsWindow(self._drag_target_hwnd):
+                target = self._drag_target_hwnd
+                pt = POINT(sx, sy)
+                user32.ScreenToClient(target, ctypes.byref(pt))
+                cx, cy = pt.x, pt.y
+            else:
+                _root, target, cx, cy = self._hit_test_pod_window(sx, sy, explicit)
+            self._drag_target_hwnd = 0
+
+            if button == "right":
+                vk, msg_up = VK_RBUTTON, WM_RBUTTONUP
+            elif button == "middle":
+                vk, msg_up = VK_MBUTTON, WM_MBUTTONUP
+            else:
+                vk, msg_up = VK_LBUTTON, WM_LBUTTONUP
+
+            self.shm_plane.set_vk(vk, False)
+            user32.PostMessageW(target, msg_up, 0, make_lparam(cx, cy))
+            return {"ok": True, "target": hex(target), "screen": [sx, sy]}
+
+    def move(self, u: float, v: float, hwnd: int | str | None = None, coord_space: str = "pod", source: str = "agent") -> dict:
+        with self._lock:
+            self._check_actor(source)
+            attach_input_desktop()
+            explicit = int(hwnd, 0) if isinstance(hwnd, str) else hwnd
+            sx, sy = self._to_screen_coords(u, v, explicit, coord_space)
+            self._update_cursor_shm(sx, sy)
+            if self._drag_target_hwnd and user32.IsWindow(self._drag_target_hwnd):
+                target = self._drag_target_hwnd
+                root = target
+                pt = POINT(sx, sy)
+                user32.ScreenToClient(target, ctypes.byref(pt))
+                cx, cy = pt.x, pt.y
+            else:
+                root, target, cx, cy = self._hit_test_pod_window(sx, sy, explicit)
             wparam = 0
             if self.shm.key_state[VK_LBUTTON] & 0x80:
                 wparam |= MK_LBUTTON
@@ -486,8 +596,10 @@ class AgentPod:
         duration: float = 0.25,
         hwnd: int | str | None = None,
         coord_space: str = "pod",
+        source: str = "agent",
     ) -> dict:
         with self._lock:
+            self._check_actor(source)
             attach_input_desktop()
             explicit = int(hwnd, 0) if isinstance(hwnd, str) else hwnd
             sx1, sy1 = self._to_screen_coords(u1, v1, explicit, coord_space)
@@ -533,8 +645,10 @@ class AgentPod:
         delta: int = -120,
         hwnd: int | str | None = None,
         coord_space: str = "pod",
+        source: str = "agent",
     ) -> dict:
         with self._lock:
+            self._check_actor(source)
             attach_input_desktop()
             explicit = int(hwnd, 0) if isinstance(hwnd, str) else hwnd
             sx, sy = self._to_screen_coords(u, v, explicit, coord_space)
@@ -563,8 +677,9 @@ class AgentPod:
             return foc
         return self._resolve_hwnd(None)
 
-    def type_text(self, text: str, hwnd: int | str | None = None, interval: float = 0.004) -> dict:
+    def type_text(self, text: str, hwnd: int | str | None = None, interval: float = 0.004, source: str = "agent") -> dict:
         with self._lock:
+            self._check_actor(source)
             attach_input_desktop()
             target = self._target_for_keys(hwnd)
             for ch in text:
@@ -577,18 +692,20 @@ class AgentPod:
                     time.sleep(interval)
             return {"ok": True, "target": hex(target), "chars": len(text)}
 
-    def paste_text(self, text: str, hwnd: int | str | None = None) -> dict:
+    def paste_text(self, text: str, hwnd: int | str | None = None, source: str = "agent") -> dict:
         """Instant Unicode/CJK/Emoji input using this Pod's isolated clipboard + Ctrl+V."""
         with self._lock:
+            self._check_actor(source)
             attach_input_desktop()
             target = self._target_for_keys(hwnd)
             self.shm_plane.set_clipboard_text(text)
             time.sleep(0.02)
-            self.hotkey("ctrl+v", hwnd=target)
+            self.hotkey("ctrl+v", hwnd=target, source=source)
             return {"ok": True, "target": hex(target), "chars": len(text)}
 
-    def hotkey(self, combo: str, hwnd: int | str | None = None) -> dict:
+    def hotkey(self, combo: str, hwnd: int | str | None = None, source: str = "agent") -> dict:
         with self._lock:
+            self._check_actor(source)
             attach_input_desktop()
             vk, ctrl, shift, alt = parse_hotkey(combo)
             target = self._target_for_keys(hwnd, prefer_root_for_chrome=True)
@@ -802,6 +919,122 @@ class AgentPod:
                 time.sleep(0.05)
                 self.hotkey("enter", hwnd=el["hwnd"])
             return {"ok": True, "ref": ref, "element": el["name"], "chars": len(text), "submitted": submit}
+
+    # -----------------------------------------------------------------------
+    # File Discovery & Export (Sandbox -> Host & Shared Work Volume)
+    # -----------------------------------------------------------------------
+
+    def list_files(self, filter_ext: str | None = None, include_cache: bool = False, limit: int = 200) -> dict:
+        """
+        List files produced inside this Pod's shared work_dir and sandbox drive mirror,
+        filtering out noisy browser cache/profile directories by default.
+        """
+        skip_dirs = {
+            "cache", "code cache", "gpucache", "dawngraphitecache", "dawnwebgpucache",
+            "grshadercache", "shadercache", "service worker", "indexeddb", "local storage",
+            "session storage", "blob_storage", "crashpad", "safebrowsing", "optimizationguide",
+            "agentpod_chrome_", "agentpod_vsc_", "agentpod_ff_", "pod_chrome_", "pod_vsc_", "pod_ff_",
+        }
+        ext = filter_ext.lower() if filter_ext else None
+        if ext and not ext.startswith("."):
+            ext = "." + ext
+
+        work_files: list[dict] = []
+        sandbox_files: list[dict] = []
+
+        # 1. Shared work volume (direct host pass-through via OpenFilePath)
+        if os.path.isdir(self.work_dir):
+            for root, _dirs, files in os.walk(self.work_dir):
+                for fn in files:
+                    if ext and not fn.lower().endswith(ext):
+                        continue
+                    fp = os.path.join(root, fn)
+                    try:
+                        st = os.stat(fp)
+                        work_files.append({
+                            "source": "work_dir",
+                            "virtual_path": fp,
+                            "host_path": fp,
+                            "size": st.st_size,
+                            "mtime": st.st_mtime,
+                        })
+                    except OSError:
+                        pass
+
+        # 2. Sandbox drive mirror (C:\Sandbox\<user>\<box>\drive\<L>\...)
+        drive_root = os.path.join(self.sandbox_root, "drive") if self.sandbox_root else ""
+        if drive_root and os.path.isdir(drive_root):
+            for root, dirs, files in os.walk(drive_root):
+                if not include_cache:
+                    dirs[:] = [
+                        d for d in dirs
+                        if d.lower() not in skip_dirs and not any(d.lower().startswith(p) for p in skip_dirs if p.endswith("_"))
+                    ]
+                for fn in files:
+                    if ext and not fn.lower().endswith(ext):
+                        continue
+                    fp = os.path.join(root, fn)
+                    rel = os.path.relpath(fp, drive_root)
+                    parts = rel.split(os.sep, 1)
+                    virt = f"{parts[0]}:\\{parts[1]}" if len(parts) == 2 else rel
+                    try:
+                        st = os.stat(fp)
+                        sandbox_files.append({
+                            "source": "sandbox",
+                            "virtual_path": virt,
+                            "host_path": fp,
+                            "size": st.st_size,
+                            "mtime": st.st_mtime,
+                        })
+                    except OSError:
+                        pass
+                if len(sandbox_files) >= limit:
+                    break
+
+        work_files.sort(key=lambda x: x["mtime"], reverse=True)
+        sandbox_files.sort(key=lambda x: x["mtime"], reverse=True)
+        return {
+            "ok": True,
+            "work_dir": self.work_dir,
+            "sandbox_root": self.sandbox_root,
+            "work_files": work_files[:limit],
+            "sandbox_files": sandbox_files[:limit],
+        }
+
+    def export_file(self, sandbox_path: str, host_dest: str) -> dict:
+        """
+        Copy a file generated inside the sandbox (either virtual path like 'D:\\out\\a.pdf'
+        or direct path under C:\\Sandbox\\<user>\\<box>\\...) to host_dest.
+        """
+        if not self.sandbox_root:
+            raise RuntimeError("Sandbox root unknown")
+
+        # Resolve virtual drive path (e.g. 'C:\foo\bar.txt') into sandbox mirror path
+        cand = sandbox_path.strip()
+        if len(cand) >= 3 and cand[1] == ":" and cand[2] in ("\\", "/"):
+            drive_letter = cand[0].upper()
+            sub = cand[3:].lstrip("\\/")
+            mirror = os.path.abspath(os.path.join(self.sandbox_root, "drive", drive_letter, sub))
+            src = mirror if os.path.exists(mirror) else os.path.abspath(cand)
+        else:
+            src = os.path.abspath(cand)
+
+        sb_abs = os.path.abspath(self.sandbox_root)
+        wk_abs = os.path.abspath(self.work_dir)
+        if not (src.lower().startswith(sb_abs.lower() + os.sep) or src.lower().startswith(wk_abs.lower() + os.sep)):
+            raise PermissionError(f"Refusing to export path outside this Pod's sandbox/work_dir: {src}")
+        if not os.path.isfile(src):
+            raise FileNotFoundError(f"Sandboxed file not found: {src}")
+
+        dest = os.path.abspath(host_dest)
+        if os.path.isdir(dest) or host_dest.endswith(("\\", "/")):
+            os.makedirs(dest, exist_ok=True)
+            dest = os.path.join(dest, os.path.basename(src))
+        else:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+
+        shutil.copy2(src, dest)
+        return {"ok": True, "src": src, "dest": dest, "size": os.path.getsize(dest)}
 
     # -----------------------------------------------------------------------
     # Teardown

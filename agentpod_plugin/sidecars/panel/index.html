@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentPod Monitor</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Control Bar -->
+    <header class="topbar">
+      <div class="top-left">
+        <span id="statusDot" class="dot offline" title="Daemon 狀態"></span>
+        <select id="podSelect" class="pod-select" title="選擇要監控／操控的 Pod">
+          <option value="">(無執行中 Pod)</option>
+        </select>
+        <button id="btnViewMode" class="btn" title="切換單 Pod 操控 / 多 Pod 總覽牆">⊞ 牆</button>
+        <button id="btnNewPod" class="btn" title="建立新 AgentPod">+ Pod</button>
+      </div>
+      <div class="top-right">
+        <button id="btnHumanLock" class="btn" title="鎖定此 Pod 給人類操作（不影響其他 Pod 的 AI）">✋ 接管</button>
+        <button id="btnAnnotateToggle" class="btn primary" title="凍結畫面並畫框／箭頭標註給 AI (Ctrl+Shift+A)">📸 標註</button>
+        <button id="btnRefresh" class="btn icon-btn" title="重新整理 Pod 清單">↻</button>
+      </div>
+    </header>
+
+    <!-- Pod Info Strip -->
+    <div id="infoStrip" class="info-strip">
+      <span id="podMeta" class="meta-text">正在連線至 AgentPod Daemon (48380)...</span>
+      <span id="fpsBadge" class="badge">-- FPS</span>
+    </div>
+
+    <!-- Main Stage -->
+    <main id="mainStage" class="stage">
+      <!-- Single Pod Interactive Viewport -->
+      <div id="singleView" class="single-view">
+        <div id="canvasStage" class="canvas-stage" tabindex="0">
+          <canvas id="streamCanvas"></canvas>
+          <canvas id="annotationCanvas" class="annotation-canvas hidden"></canvas>
+          <div id="emptyHint" class="empty-hint">
+            <div class="empty-title">尚無選中的 AgentPod</div>
+            <div class="empty-sub">請點右上角 <b>+ Pod</b> 建立沙盒，或由 AI Agent 透過 MCP 建立後自動出現。</div>
+          </div>
+          <div id="takeoverBanner" class="takeover-banner hidden">✋ 人工接管鎖定中（僅暫停此 Pod 的 AI，其餘 Pod 照常運行）</div>
+        </div>
+      </div>
+
+      <!-- Multi-Pod Thumbnail Wall -->
+      <div id="wallView" class="wall-view hidden"></div>
+    </main>
+
+    <!-- Ask AI Popover (in Annotate mode) -->
+    <div id="askPopover" class="ask-popover hidden">
+      <div class="ask-head">
+        <span>💬 傳送標註截圖給 AI 討論</span>
+        <button id="btnAskClose" class="btn icon-btn">✕</button>
+      </div>
+      <textarea id="askInput" rows="3" placeholder="輸入給 AI 的說明或操作指示（例如：請幫我點紅框裡這個按鈕並下載報表）..."></textarea>
+      <div class="ask-actions">
+        <span class="meta-text">將自動附上 Pod ID、工作區路徑與標註原圖連結</span>
+        <button id="btnAskSubmit" class="btn primary">送出給 AI</button>
+      </div>
+    </div>
+
+    <!-- Bottom Dock: Normal Input Bar -->
+    <footer id="normalDock" class="dock">
+      <div class="quick-row">
+        <input id="quickTextInput" type="text" class="text-input" placeholder="輸入中文／英文／網址按 Enter 即刻透過 Pod 獨立剪貼簿貼上..." />
+        <button id="btnQuickPaste" class="btn" title="貼上文字">貼上</button>
+        <button id="btnQuickEnter" class="btn" title="送出 Enter">↵</button>
+        <button id="btnKeyCtrlL" class="btn" title="Ctrl+L 聚焦網址列">Ctrl+L</button>
+        <button id="btnKeyEsc" class="btn" title="Esc">Esc</button>
+        <button id="btnShowFiles" class="btn" title="查看此 Pod 產出檔案與路徑">📁</button>
+      </div>
+      <div id="filesDrawer" class="files-drawer hidden"></div>
+    </footer>
+
+    <!-- Bottom Dock: Annotation Toolbar (shown when Annotating) -->
+    <footer id="annotDock" class="dock annot-dock hidden">
+      <div class="annot-row">
+        <div class="tool-group">
+          <button class="btn annot-tool active" data-tool="pen" title="自由畫筆">✏️</button>
+          <button class="btn annot-tool" data-tool="rect" title="方框">⬜</button>
+          <button class="btn annot-tool" data-tool="arrow" title="箭頭">➡️</button>
+        </div>
+        <div class="color-group">
+          <button class="swatch active" data-color="#ef4444" style="background:#ef4444"></button>
+          <button class="swatch" data-color="#eab308" style="background:#eab308"></button>
+          <button class="swatch" data-color="#22c55e" style="background:#22c55e"></button>
+          <button class="swatch" data-color="#3b82f6" style="background:#3b82f6"></button>
+          <button class="swatch" data-color="#ffffff" style="background:#ffffff"></button>
+        </div>
+        <div class="size-group">
+          <button class="btn annot-size" data-size="2">細</button>
+          <button class="btn annot-size active" data-size="4">中</button>
+          <button class="btn annot-size" data-size="8">粗</button>
+        </div>
+        <div class="tool-group">
+          <button id="btnAnnotUndo" class="btn" title="復原">↩️</button>
+          <button id="btnAnnotClear" class="btn" title="清除標註">🗑️</button>
+        </div>
+        <div class="tool-group right-push">
+          <button id="btnAnnotCopy" class="btn" title="複製標註截圖至剪貼簿">📋 複製</button>
+          <button id="btnAnnotSend" class="btn primary" title="傳送標註截圖給 AI 討論">💬 問 AI</button>
+          <button id="btnAnnotExit" class="btn" title="結束標註恢復即時畫面">✕</button>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/annotator.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

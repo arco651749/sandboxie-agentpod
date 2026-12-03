@@ -149,6 +149,16 @@ def main():
     p_uf.add_argument("text")
     p_uf.add_argument("--submit", action="store_true")
 
+    p_fi = sub.add_parser("files", help="List files produced in a Pod's work_dir and sandbox mirror")
+    p_fi.add_argument("pod_id")
+    p_fi.add_argument("--ext", default=None)
+    p_fi.add_argument("--include-cache", action="store_true")
+
+    p_ex = sub.add_parser("export", help="Export a file from Pod sandbox to host destination")
+    p_ex.add_argument("pod_id")
+    p_ex.add_argument("sandbox_path")
+    p_ex.add_argument("host_dest")
+
     args = ap.parse_args()
     if args.cmd == "daemon":
         run_server(args.host, args.port, args.mount)
@@ -233,6 +243,15 @@ def main():
     elif args.cmd == "fill":
         res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/uia/fill", {
             "ref": args.ref, "text": args.text, "submit": args.submit
+        })
+    elif args.cmd == "files":
+        qs = urllib.parse.urlencode({
+            k: v for k, v in [("ext", args.ext), ("include_cache", "1" if args.include_cache else None)] if v
+        })
+        res = api_request(base, "GET", f"/pods/{urllib.parse.quote(args.pod_id)}/files?{qs}")
+    elif args.cmd == "export":
+        res = api_request(base, "POST", f"/pods/{urllib.parse.quote(args.pod_id)}/export", {
+            "sandbox_path": args.sandbox_path, "host_dest": args.host_dest
         })
     else:
         raise SystemExit(f"Unknown command: {args.cmd}")

@@ -238,6 +238,32 @@ TOOLS = [
             "required": ["pod_id", "ref", "text"],
         },
     },
+    {
+        "name": "pod_files",
+        "description": "List files generated inside an AgentPod (returns both the direct pass-through work_dir paths and sandbox mirror host_paths so the Agent can read/process them directly).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pod_id": {"type": "string"},
+                "ext": {"type": "string", "description": "Optional extension filter, e.g. '.pdf' or 'png'"},
+                "include_cache": {"type": "boolean", "default": False},
+            },
+            "required": ["pod_id"],
+        },
+    },
+    {
+        "name": "pod_export",
+        "description": "Copy a file created inside an AgentPod sandbox (virtual path or sandbox mirror path) to a destination path on the host.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pod_id": {"type": "string"},
+                "sandbox_path": {"type": "string", "description": "Virtual path inside sandbox (e.g. 'D:\\\\out\\\\a.pdf') or host mirror path under C:\\\\Sandbox\\\\..."},
+                "host_dest": {"type": "string", "description": "Destination file or folder path on the host"},
+            },
+            "required": ["pod_id", "sandbox_path", "host_dest"],
+        },
+    },
 ]
 
 
@@ -246,8 +272,18 @@ def _http(method: str, path: str, body: dict | None = None):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(raw)
+            if isinstance(payload, dict):
+                return payload
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {e.code}: {raw}") from e
 
 
 def dispatch_tool(name: str, args: dict) -> list[dict]:
@@ -298,6 +334,13 @@ def dispatch_tool(name: str, args: dict) -> list[dict]:
         res = _http("POST", f"/pods/{pid}/uia/act", args)
     elif name == "pod_uia_fill":
         res = _http("POST", f"/pods/{pid}/uia/fill", args)
+    elif name == "pod_files":
+        qs = urllib.parse.urlencode({
+            k: v for k, v in [("ext", args.get("ext")), ("include_cache", "1" if args.get("include_cache") else None)] if v
+        })
+        res = _http("GET", f"/pods/{pid}/files?{qs}")
+    elif name == "pod_export":
+        res = _http("POST", f"/pods/{pid}/export", args)
     else:
         raise ValueError(f"Unknown tool: {name}")
 

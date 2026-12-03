@@ -169,6 +169,12 @@ def make_handler(manager: PodManager):
                     if sub == "clipboard":
                         self._send_json({"ok": True, "text": pod.clipboard_get()})
                         return
+                    if sub == "files":
+                        ext = qs.get("ext", [None])[0]
+                        inc_cache = qs.get("include_cache", ["0"])[0] in ("1", "true", "yes")
+                        limit = int(qs.get("limit", ["200"])[0])
+                        self._send_json(pod.list_files(filter_ext=ext, include_cache=inc_cache, limit=limit))
+                        return
                     if sub == "screenshot":
                         fmt = (qs.get("format", ["PNG"])[0]).upper()
                         max_w = int(qs.get("max_width", ["0"])[0])
@@ -250,6 +256,25 @@ def make_handler(manager: PodManager):
                             double=bool(body.get("double", False)),
                             hwnd=body.get("hwnd"),
                             coord_space=body.get("coord_space", "pod"),
+                            source=body.get("source", "agent"),
+                        )
+                    elif action == "mouse-down":
+                        res = pod.mouse_down(
+                            u=float(body["u"]),
+                            v=float(body["v"]),
+                            button=body.get("button", "left"),
+                            hwnd=body.get("hwnd"),
+                            coord_space=body.get("coord_space", "pod"),
+                            source=body.get("source", "agent"),
+                        )
+                    elif action == "mouse-up":
+                        res = pod.mouse_up(
+                            u=float(body["u"]),
+                            v=float(body["v"]),
+                            button=body.get("button", "left"),
+                            hwnd=body.get("hwnd"),
+                            coord_space=body.get("coord_space", "pod"),
+                            source=body.get("source", "agent"),
                         )
                     elif action == "move":
                         res = pod.move(
@@ -257,6 +282,7 @@ def make_handler(manager: PodManager):
                             v=float(body["v"]),
                             hwnd=body.get("hwnd"),
                             coord_space=body.get("coord_space", "pod"),
+                            source=body.get("source", "agent"),
                         )
                     elif action == "drag":
                         res = pod.drag(
@@ -269,6 +295,7 @@ def make_handler(manager: PodManager):
                             duration=float(body.get("duration", 0.25)),
                             hwnd=body.get("hwnd"),
                             coord_space=body.get("coord_space", "pod"),
+                            source=body.get("source", "agent"),
                         )
                     elif action == "wheel":
                         res = pod.wheel(
@@ -277,17 +304,29 @@ def make_handler(manager: PodManager):
                             delta=int(body.get("delta", -120)),
                             hwnd=body.get("hwnd"),
                             coord_space=body.get("coord_space", "pod"),
+                            source=body.get("source", "agent"),
                         )
                     elif action == "type":
                         res = pod.type_text(
                             text=body["text"],
                             hwnd=body.get("hwnd"),
                             interval=float(body.get("interval", 0.004)),
+                            source=body.get("source", "agent"),
                         )
                     elif action == "paste":
-                        res = pod.paste_text(text=body["text"], hwnd=body.get("hwnd"))
+                        res = pod.paste_text(
+                            text=body["text"],
+                            hwnd=body.get("hwnd"),
+                            source=body.get("source", "agent"),
+                        )
                     elif action == "hotkey":
-                        res = pod.hotkey(combo=body["combo"], hwnd=body.get("hwnd"))
+                        res = pod.hotkey(
+                            combo=body["combo"],
+                            hwnd=body.get("hwnd"),
+                            source=body.get("source", "agent"),
+                        )
+                    elif action == "human-lock":
+                        res = pod.set_human_lock(bool(body.get("locked", False)))
                     elif action == "clipboard":
                         res = pod.clipboard_set(body.get("text", ""))
                     elif action == "uia":
@@ -309,6 +348,11 @@ def make_handler(manager: PodManager):
                             clear_first=bool(body.get("clear_first", True)),
                             submit=bool(body.get("submit", False)),
                         )
+                    elif action == "export":
+                        res = pod.export_file(
+                            sandbox_path=body["sandbox_path"],
+                            host_dest=body["host_dest"],
+                        )
                     else:
                         self._send_json({"ok": False, "error": f"Unknown action: {action}"}, status=404)
                         return
@@ -321,6 +365,12 @@ def make_handler(manager: PodManager):
                 self._send_json({"ok": False, "error": f"Missing or unknown key: {e}"}, status=400)
             except ValueError as e:
                 self._send_json({"ok": False, "error": str(e)}, status=400)
+            except RuntimeError as e:
+                msg = str(e)
+                if msg.startswith("PAUSED_BY_HUMAN"):
+                    self._send_json({"ok": False, "code": "PAUSED_BY_HUMAN", "error": msg}, status=423)
+                else:
+                    self._send_json({"ok": False, "error": msg}, status=500)
             except Exception as e:
                 self._send_json({"ok": False, "error": repr(e)}, status=500)
 
