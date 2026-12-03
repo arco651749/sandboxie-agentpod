@@ -600,6 +600,7 @@
     <ClCompile Include="guidlg.c" />
     <ClCompile Include="guienum.c" />
     <ClCompile Include="guihook.c" />
+    <ClCompile Include="agentpod.c" />
     <ClCompile Include="guimisc.c" />
     <ClCompile Include="guimsg.c" />
     <ClCompile Include="guiprop.c" />
@@ -816,6 +817,7 @@
     </ClCompile>
     <ClInclude Include="dump.h" />
     <ClInclude Include="guidlg.h" />
+    <ClInclude Include="agentpod_shm.h" />
     <ClInclude Include="gui_p.h" />
     <ClInclude Include="handle.h" />
     <ClInclude Include="hook.h" />

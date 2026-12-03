@@ -23,6 +23,7 @@
 #include "dll.h"
 
 #include "gui_p.h"
+#include "agentpod_shm.h"
 #include "core/svc/GuiWire.h"
 
 
@@ -393,6 +394,9 @@ _FX HWND Gui_SetParent(HWND hWndChild, HWND hWndNewParent)
 
 _FX BOOL Gui_ClipCursor(const RECT *lpRect)
 {
+    if (AgentPod_IsVirtualInputEnabled())
+        return AgentPod_ClipCursor(lpRect);
+
 	if (Gui_BlockInterferenceControl && lpRect) {
 		SetLastError(ERROR_ACCESS_DENIED);
 		return FALSE;
@@ -557,6 +561,9 @@ _FX BOOL Gui_GetIconInfo(HICON hIcon, PICONINFO piconinfo)
 
 _FX BOOL Gui_SetCursorPos(int x, int y)
 {
+    if (AgentPod_IsVirtualInputEnabled())
+        return AgentPod_SetCursorPos(x, y);
+
 	if (Gui_BlockInterferenceControl)
 		return FALSE;
 	
@@ -597,6 +604,9 @@ _FX BOOL Gui_SetForegroundWindow(HWND hWnd)
     GUI_SET_FOREGROUND_WINDOW_REQ req;
     void *rpl;
 
+    if (AgentPod_IsVirtualInputEnabled())
+        return AgentPod_SetForegroundWindow(hWnd);
+
 	if (Gui_BlockInterferenceControl)	{
 		SetLastError(ERROR_ACCESS_DENIED);
 		return FALSE;
@@ -632,6 +642,9 @@ _FX BOOL Gui_SetForegroundWindow(HWND hWnd)
 
 _FX HMONITOR Gui_MonitorFromWindow(HWND hWnd, DWORD dwFlags)
 {
+    if (AgentPod_IsConfineMonitorEnabled())
+        return AgentPod_MonitorFromWindow(hWnd, dwFlags);
+
     ULONG err = GetLastError();
     HMONITOR result = __sys_MonitorFromWindow(hWnd, dwFlags);
     if (! result) {
@@ -680,6 +693,9 @@ _FX BOOL Gui_BlockInput(BOOL fBlockIt)
 
 _FX UINT Gui_SendInput(ULONG nInputs, LPINPUT pInputs, ULONG cbInput)
 {
+    if (AgentPod_IsVirtualInputEnabled())
+        return 0;
+
     //
     // we are going to pass the input to the system one INPUT structure
     // at a time, so we can check for change in the foreground window
@@ -781,6 +797,9 @@ _FX BOOL Gui_GetUserObjectInformationW(
 
 _FX BOOL Gui_OpenClipboard(HWND hwnd)
 {
+    if (AgentPod_IsVirtualClipEnabled())
+        return AgentPod_OpenClipboard(hwnd);
+
     BOOL ok = __sys_OpenClipboard(hwnd);
     if (ok) {
         Gui_OpenClipboard_hwnd = hwnd;
@@ -798,6 +817,9 @@ _FX BOOL Gui_OpenClipboard(HWND hwnd)
 
 _FX BOOL Gui_CloseClipboard(void)
 {
+    if (AgentPod_IsVirtualClipEnabled())
+        return AgentPod_CloseClipboard();
+
     //
     // this request is used on Windows Vista and later where we need to
     // adjust the internal integrity level numbers stored in the clipboard.
@@ -867,6 +889,9 @@ _FX BOOL Gui_CloseClipboard(void)
 
 _FX HANDLE Gui_SetClipboardData(UINT uFormat, HANDLE hMem)
 {
+    if (AgentPod_IsVirtualClipEnabled())
+        return AgentPod_SetClipboardData(uFormat, hMem);
+
     if (!SbieApi_QueryConfBool(NULL, L"OpenClipboard", TRUE))
         return NULL;
 
@@ -881,6 +906,9 @@ _FX HANDLE Gui_SetClipboardData(UINT uFormat, HANDLE hMem)
 
 _FX BOOL Gui_EmptyClipboard()
 {
+    if (AgentPod_IsVirtualClipEnabled())
+        return AgentPod_EmptyClipboard();
+
     if (!SbieApi_QueryConfBool(NULL, L"OpenClipboard", TRUE))
         return FALSE;
 
@@ -895,6 +923,9 @@ _FX BOOL Gui_EmptyClipboard()
 
 _FX HANDLE Gui_GetClipboardData(UINT uFormat)
 {
+    if (AgentPod_IsVirtualClipEnabled())
+        return AgentPod_GetClipboardData(uFormat);
+
     static HANDLE *_hGlobalClipData = NULL;
     HANDLE hGlobalRet;
     HWND OpenClipboardHwnd;
@@ -1744,6 +1775,8 @@ _FX int Gui_ShowCursor(BOOL bShow)
 
 _FX HWND Gui_SetActiveWindow(HWND hWnd) 
 {
+	if (AgentPod_IsVirtualInputEnabled())
+		return AgentPod_SetActiveWindow(hWnd);
 	if (Gui_BlockInterferenceControl)
 		return NULL;
 	return __sys_SetActiveWindow(hWnd);
@@ -1757,6 +1790,8 @@ _FX HWND Gui_SetActiveWindow(HWND hWnd)
 
 _FX BOOL  Gui_BringWindowToTop(HWND hWnd) 
 {
+	if (AgentPod_IsVirtualInputEnabled())
+		return AgentPod_BringWindowToTop(hWnd);
 	if (Gui_BlockInterferenceControl)
 		return FALSE;
 	return __sys_BringWindowToTop(hWnd);
@@ -1770,6 +1805,10 @@ _FX BOOL  Gui_BringWindowToTop(HWND hWnd)
 
 _FX void Gui_SwitchToThisWindow(HWND hWnd, BOOL fAlt) 
 {
+	if (AgentPod_IsVirtualInputEnabled()) {
+		AgentPod_SwitchToThisWindow(hWnd, fAlt);
+		return;
+	}
 	if (Gui_BlockInterferenceControl)
 		return;
 	__sys_SwitchToThisWindow(hWnd, fAlt);

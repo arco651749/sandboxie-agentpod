@@ -24,6 +24,7 @@
 
 #define GUI_DEFINE_SYS_VARIABLES
 #include "gui_p.h"
+#include "agentpod_shm.h"
 #include "taskbar.h"
 #include "core/svc/GuiWire.h"
 #include "common/my_version.h"
@@ -593,6 +594,9 @@ import_fail:
 
         SBIEDLL_HOOK_GUI(AttachThreadInput);
     }
+
+    if (ok)
+        ok = Gui_InitAgentPod(module);
 
     return ok;
 }
@@ -1424,6 +1428,11 @@ _FX HWND Gui_CreateWindowExW(
 		if (dwExStyle & WS_EX_TOPMOST)
 			dwExStyle = dwExStyle & ~WS_EX_TOPMOST;
 	}
+
+    if (AgentPod_IsEnabled()) {
+        AgentPod_AdjustCreateWindow(
+            &dwExStyle, dwStyle, hWndParent, &x, &y, &nWidth, &nHeight);
+    }
 			
     //
     // create window
@@ -1460,6 +1469,9 @@ _FX HWND Gui_CreateWindowExW(
 
     if (hwndResult && !hWndParent && Gui_UseProtectScreen)
         Gui_ProtectScreen(hwndResult);
+
+    if (hwndResult && AgentPod_IsEnabled())
+        AgentPod_OnWindowCreated(hwndResult, dwStyle, hWndParent);
 
     //
     // replace window procedure
@@ -1542,6 +1554,11 @@ _FX HWND Gui_CreateWindowExA(
             hWndParent = NULL;
     }
 
+    if (AgentPod_IsEnabled()) {
+        AgentPod_AdjustCreateWindow(
+            &dwExStyle, dwStyle, hWndParent, &x, &y, &nWidth, &nHeight);
+    }
+
     //
     // create window
     //
@@ -1577,6 +1594,9 @@ _FX HWND Gui_CreateWindowExA(
 
     if (hwndResult && !hWndParent && Gui_UseProtectScreen)
         Gui_ProtectScreen(hwndResult);
+
+    if (hwndResult && AgentPod_IsEnabled())
+        AgentPod_OnWindowCreated(hwndResult, dwStyle, hWndParent);
 
     //
     // replace window procedure
@@ -2018,6 +2038,9 @@ _FX BOOL Gui_MoveWindow(
         }
     }
 
+    if (AgentPod_IsEnabled())
+        AgentPod_AdjustMoveWindow(hWnd, &x, &y, &w, &h);
+
     return __sys_MoveWindow(hWnd, x, y, w, h, bRepaint);
 }
 
@@ -2036,6 +2059,9 @@ _FX BOOL Gui_SetWindowPos(
         SetLastError(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
+
+    if (AgentPod_IsEnabled())
+        AgentPod_AdjustSetWindowPos(hWnd, &hWndInsertAfter, &x, &y, &w, &h, &flags);
 
     //
     // use SbieSvc GUI Proxy if hWnd is accessible but outside the sandbox
