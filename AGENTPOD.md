@@ -72,14 +72,17 @@ python.exe -X utf8 -m agentpod.cli doctor --json
 | **Vision & UIA** | `pod_screenshot` (`annotate_uia=true` for Set-of-Mark `@1..@N`), `pod_uia_snapshot`, `pod_uia_diff`, `pod_uia_act`, `pod_uia_fill` |
 | **Files** | `pod_files`, `pod_export` |
 
-## Security & Isolation Highlights
+## Security, UX & Isolation Highlights
 
 - **Split SHM ABI v2**: Host-written config lives in `Local\SbieAgentPod_<Box>_Cfg` (40 B, read-only to same-user sandboxed processes via Windows `OWNER RIGHTS` `OW` SDDL); sandbox-writable state lives in `_State` (RW only, `WRITE_DAC` stripped) guarded by `_ClipMtx` Named Mutex.
 - **Clipboard Isolation**: `OpenClipboard=n` isolates each Pod's clipboard from the host and other Pods; `SbieDll.dll` intercepts Win32 clipboard APIs with UTF-16 NUL-safe bounds and deferred-free caching.
 - **Localhost API Hardening**: Per-port Bearer token stored in `%LOCALAPPDATA%\AgentPod\daemon_<port>.token` with user-only ACL, strict `Host`/`Origin` validation on HTTP & WebSocket, and handle-based NTFS reparse-point blocking in `pod_export`.
+- **Explicit Sidecar Takeover Mode (`👁 觀看中` vs `🔒 接管中` / View-Only vs Takeover)**: The Sidecar monitor defaults to read-only viewing so accidental cursor hover or clicks never interrupt running agents. Clicking **`✋ 接管` (Takeover)** simultaneously pauses AI input for that Pod (`PAUSED_BY_HUMAN`) and unlocks human mouse, keyboard, IME, and quick-paste controls.
+- **Mixed-DPI, Taskbar-Aware Tiles & Native Dialogs**: AgentPod runs in `Per-Monitor V2` DPI awareness, slices virtual monitor tiles from Windows `rcWork` (automatically excluding the secondary taskbar), and discovers/operates sandboxed native Win32 dialogs (`#32770` File Open/Save, `#32768` menus) with Z-order child hit-testing and `Edit` control shortcuts (`Ctrl+A/C/V/X/Z`).
 
 ## Known Limitations
 
 - **Win11 MSIX Store Apps**: Packaged `WindowsApps` (e.g., Win11 MSIX Notepad) and legacy XP-era utilities do not behave reliably on negative-coordinate virtual monitors; modern Win32, Chromium, Firefox, Electron, Qt, Blender, KiCad, and FreeCAD apps work cleanly.
+- **OS Auth / Passkey Prompts**: Windows Hello / Passkey hardware challenges and UAC elevation dialogs run outside the sandbox boundary and are blocked inside Sandboxie; use standard password/2FA sign-in or an existing logged-in browser profile instead.
 - **Non-UIA / Owner-Drawn Surfaces**: Native `CUIAutomation8` (`pod_uia_*`) only sees elements exposed by UIA providers. `<canvas>`, WebGL, 3D viewports, and games require falling back to `pod_screenshot` + `pod_click(u, v)`.
 - **Kernel Testing**: Changes under `Sandboxie/core/dll` require manual Windows validation; run the verification suites under `agentpod_tools/test_phase*.py` and `agentpod_tools/test_uia_som.py`.

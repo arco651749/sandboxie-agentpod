@@ -57,13 +57,15 @@ description: 多 Agent 零干擾 Windows GUI 虛擬工作區平台（AgentPod）
 
 ## 3. 人機協作與 `PAUSED_BY_HUMAN` 處理規範
 
-當使用者在 **AgentPod Sidecar** 切換到某個 Pod 並點擊畫面、輸入鍵盤，或按下「接管中（Human Lock）」時：
-- 系統只會鎖定**該單一 Pod**（其他 Pod 的 Agent 繼續全速執行，完全不受影響）。
-- 若你在被人類接管的 Pod 上呼叫任何輸入類工具，Daemon 會回傳 HTTP `423 Locked` 與 `{"ok": false, "code": "PAUSED_BY_HUMAN", "error": "..."}`，MCP 工具會以 `isError: true` 回報 `[PAUSED_BY_HUMAN] ...`。
-- **正確應對方式**：
-  1. **絕對不要**連續重試或搶奪人類操作權。
-  2. 立即暫停該 Pod 的動作，告知使用者該 Pod 正由人類接管，等待使用者操作完畢解除鎖定，或透過 Sidecar `Ask AI`（可附帶向量標註截圖）傳回指示。
-  3. 唯讀工具（`pod_list`、`pod_windows`、`pod_screenshot`、`pod_uia_snapshot`、`pod_files`）在人類接管期間仍可正常呼叫。
+AgentPod Sidecar 採用**顯式雙模式**設計：
+- **預設為「👁 觀看中（純觀看模式）」**：使用者的滑鼠經過或誤點畫面都不會傳進沙盒，也不會打斷正在工作的 AI。
+- **使用者點擊右上角「`✋ 接管`」切換為「`🔒 接管中`（`human_locked=true`）」時**：
+  - 系統只會鎖定**該單一 Pod**（其他 Pod 的 Agent 繼續全速執行，完全不受影響），同時開放使用者的滑鼠、鍵盤、中文輸入法與下方快捷輸入列。
+  - 若你在被人類接管的 Pod 上呼叫任何輸入類工具，Daemon 會回傳 HTTP `423 Locked` 與 `{"ok": false, "code": "PAUSED_BY_HUMAN", "error": "..."}`，MCP 工具會以 `isError: true` 回報 `[PAUSED_BY_HUMAN] ...`。
+  - **正確應對方式**：
+    1. **絕對不要**連續重試或搶奪人類操作權。
+    2. 立即暫停該 Pod 的動作，告知使用者該 Pod 正由人類接管，等待使用者操作完畢解除鎖定（再點一下「`🔒 接管中`」），或透過 Sidecar `Ask AI`（可附帶向量標註截圖）傳回指示。
+    3. 唯讀工具（`pod_list`、`pod_windows`、`pod_screenshot`、`pod_uia_snapshot`、`pod_uia_diff`、`pod_clipboard_get`、`pod_files`）在人類接管期間仍可正常呼叫。
 
 ## 4. 常見 64-bit 軟體實戰操作備忘（已驗證框架矩陣）
 
@@ -71,7 +73,7 @@ description: 多 Agent 零干擾 Windows GUI 虛擬工作區平台（AgentPod）
 |----------|------|--------------------|
 | **Google Chrome** | Chromium | 使用 `pod_launch_chrome(pod_id, url=...)`。網址列導覽：`pod_hotkey(pod_id, "ctrl+l")` → `pod_paste(pod_id, url)` → `pod_hotkey(pod_id, "enter")`。表單優先用 `pod_uia_snapshot` + `pod_uia_fill` / `pod_uia_act`。首次匯入主機 Profile 時，Google 帳號因 App-Bound Encryption 需於沙盒內 Verify 一次，之後會自動保留（`preserved_existing`）。 |
 | **Mozilla Firefox** | Gecko | 使用 `pod_launch_firefox(pod_id, url=...)`。匯入主機 Profile 時自動解析 `profiles.ini` 並跳過數 GB `storage` 快取，書籤、套件與登入態可直接免 Verify 保留。**已知限制**：`AgentPod -> Firefox` 貼上 (`pod_paste`) 100% 正常；`Firefox -> AgentPod` 的 `Ctrl+C` 走 COM `ole32!OleSetClipboard`，抓取網頁內容請改用 UIA 或下載存檔。 |
-| **VS Code** | Electron | 使用 `pod_launch(pod_id, exe="%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe", args=["--no-sandbox", "--disable-gpu-sandbox", "--new-window", "<work_dir>"])`（**必須**帶 `--no-sandbox --disable-gpu-sandbox`）。命令面板用 `"ctrl+shift+p"`，支援完整 `Ctrl+A` / `Ctrl+C` 讀回 `pod_clipboard_get`。 |
+| **VS Code** | Electron | 使用 `pod_launch(pod_id, exe="C:\\Users\\<User>\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe", args=["--no-sandbox", "--disable-gpu-sandbox", "--new-window", "<work_dir>"])`（請傳完整路徑，且**必須**帶 `--no-sandbox --disable-gpu-sandbox`）。命令面板用 `"ctrl+shift+p"`，支援完整 `Ctrl+A` / `Ctrl+C` 讀回 `pod_clipboard_get`。 |
 | **Blender 5.2** | OpenGL / Ghost | `exe="C:\\Program Files\\Blender Foundation\\Blender 5.2\\blender.exe"`。完整支援 GPU 硬體加速渲染。3D 視口旋轉用 `pod_drag(..., button="middle")`，縮放用 `pod_wheel`。 |
 | **FreeCAD 1.1** | Qt6 / Coin3D | `exe="C:\\Program Files\\FreeCAD 1.1\\bin\\freecad.exe"`。主視窗與彈窗自動限位在 Pod Tile 內；輸出檔（`.FCStd` / `.step` / `.stl`）請直接寫入 `work_dir`。 |
 | **KiCad 10.0** | wxWidgets | `exe="C:\\Program Files\\KiCad\\10.0\\bin\\kicad.exe"`。UIA 控制項樹清晰，輸出 Gerber/PDF/BOM 建議直接指向 `work_dir`。 |
@@ -80,5 +82,8 @@ description: 多 Agent 零干擾 Windows GUI 虛擬工作區平台（AgentPod）
 ## 5. 認證、連線與排錯
 
 - **Localhost Token 安全認證**：AgentPod Daemon (`127.0.0.1:48380`) 與 60 FPS DXGI WebSocket (`127.0.0.1:48381`) 預設啟用高熵 Bearer Token 認證（自動儲存於 `%LOCALAPPDATA%\AgentPod\daemon_48380.token`，僅限目前使用者可讀），MCP Server、CLI 與 Sidecar 會自動讀取並附帶憑證。
+- **跨螢幕 DPI 與工作列避讓**：Daemon 預設啟用 `Per-Monitor V2` DPI 感知，並以 Windows `rcWork` 計算 Tile 區域（自動避開副螢幕工作列），支援混用不同縮放倍率（如主螢幕 175% + 虛擬螢幕 100%）。
+- **原生 Windows 檔案對話框（`#32770`）**：系統會透過 `SbieApi_QueryProcess` 自動納入沙盒內的開檔／存檔視窗，支援 Z-Order 子控制項點擊（網址列、`Open`、`Cancel`、`File name`）與 `Edit` 編輯框快捷鍵（`Ctrl+A/C/V/X/Z`）。
+- **系統驗證限制**：Windows Hello / Passkey 與 UAC 彈窗屬於沙盒外權限邊界，無法在沙盒內直接觸發，登入網站時請改用密碼／手機驗證或沿用已登入的沙盒 Profile。
 - **全 64-bit 環境**：AgentPod 專為 64-bit Windows 應用程式設計。
 - **沙盒檔案穿透**：若寫入 `work_dir` (`D:\AgentPod_Work\<Box>`) 的檔案未立即出現在主機，請提醒使用者以系統管理員執行一次 `deploy_sbiedll.ps1 -PodCount 8`。
