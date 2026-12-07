@@ -20,6 +20,13 @@ from PIL import Image
 from .display_pool import TileSlot
 from .uia_engine import PodUiaSession, compute_uia_diff, draw_som_overlay
 from .shm import (
+    BS_GROUPBOX,
+    EM_SETSEL,
+    GA_ROOT,
+    GW_CHILD,
+    GW_HWNDNEXT,
+    GWL_EXSTYLE,
+    GWL_STYLE,
     MK_LBUTTON,
     MK_MBUTTON,
     MK_RBUTTON,
@@ -45,6 +52,7 @@ from .shm import (
     WM_CLOSE,
     WM_KEYDOWN,
     WM_KEYUP,
+    WM_KILLFOCUS,
     WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN,
     WM_LBUTTONUP,
@@ -55,12 +63,17 @@ from .shm import (
     WM_MOUSEWHEEL,
     WM_NCACTIVATE,
     WM_NCHITTEST,
+    WM_PASTE,
+    WM_COPY,
+    WM_CUT,
+    WM_UNDO,
     WM_RBUTTONDOWN,
     WM_RBUTTONUP,
     WM_SETCURSOR,
     WM_SETFOCUS,
     WM_SYSKEYDOWN,
     WM_SYSKEYUP,
+    WS_EX_TRANSPARENT,
     PodSharedMemory,
     attach_input_desktop,
     gdi32,
@@ -742,8 +755,11 @@ class AgentPod:
     def focus_window(self, hwnd: int | str, focus_child: int | None = None) -> dict:
         with self._lock:
             attach_input_desktop()
-            root = self._resolve_hwnd(hwnd)
-            target_focus = focus_child if (focus_child and user32.IsWindow(focus_child)) else root
+            raw = self._resolve_hwnd(hwnd)
+            root = int(user32.GetAncestor(raw, GA_ROOT) or raw)
+            if not user32.IsWindow(root):
+                root = raw
+            target_focus = focus_child if (focus_child and user32.IsWindow(focus_child)) else raw
             prev_fg = int(self.shm.fg_hwnd)
             prev_focus = int(self.shm.focus_hwnd)
 
@@ -755,14 +771,19 @@ class AgentPod:
             self.shm.focus_hwnd = target_focus
             self.shm.seq += 1
 
-            if prev_fg and prev_fg != root and user32.IsWindow(prev_fg):
-                user32.SendNotifyMessageW(prev_fg, WM_ACTIVATE, WA_INACTIVE, root)
-                user32.SendNotifyMessageW(prev_fg, WM_NCACTIVATE, 0, 0)
+            prev_focus_valid = bool(prev_focus and user32.IsWindow(prev_focus))
+            if prev_focus_valid and prev_focus != target_focus:
+                user32.SendNotifyMessageW(prev_focus, WM_KILLFOCUS, target_focus, 0)
 
-            user32.SetWindowPos(root, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
-            user32.SendNotifyMessageW(root, WM_NCACTIVATE, 1, 0)
-            user32.SendNotifyMessageW(root, WM_ACTIVATE, WA_ACTIVE, prev_fg)
-            user32.SendNotifyMessageW(target_focus, WM_SETFOCUS, 0, 0)
+            if prev_fg != root:
+                if prev_fg and user32.IsWindow(prev_fg):
+                    user32.SendNotifyMessageW(prev_fg, WM_ACTIVATE, WA_INACTIVE, root)
+                    user32.SendNotifyMessageW(prev_fg, WM_NCACTIVATE, 0, 0)
+                user32.SetWindowPos(root, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                user32.SendNotifyMessageW(root, WM_NCACTIVATE, 1, 0)
+                user32.SendNotifyMessageW(root, WM_ACTIVATE, WA_ACTIVE, prev_fg)
+
+            user32.SendNotifyMessageW(target_focus, WM_SETFOCUS, prev_focus if prev_focus_valid else 0, 0)
             return {"ok": True, "hwnd": hex(root), "focus_hwnd": hex(target_focus)}
 
     def close_window(self, hwnd: int | str) -> dict:
@@ -818,19 +839,37 @@ class AgentPod:
 
         # If a window inside this Pod currently holds virtual mouse capture (e.g. mid-drag), deliver to it!
         cap = int(self.shm.capture_hwnd)
-        if cap and user32.IsWindow(cap):
+        if cap and user32.IsWindow(cap) and user32.IsWindowVisible(cap):
             pt = POINT(sx, sy)
             user32.ScreenToClient(cap, ctypes.byref(pt))
             return root, cap, pt.x, pt.y
 
+        # Walk visible, enabled child windows strictly in Win32 Z-order using screen-space rects.
+        # (Win32 ChildWindowFromPointEx fails / returns NULL on themed #32770 / Explorer controls
+        #  such as Open/Cancel buttons, File name Edit, and Address Bar ToolbarWindow32.)
         cur = root
-        for _ in range(12):
-            pt = POINT(sx, sy)
-            user32.ScreenToClient(cur, ctypes.byref(pt))
-            child = user32.ChildWindowFromPointEx(cur, pt, 0x0001 | 0x0002)
-            if not child or child == cur:
-                return root, cur, pt.x, pt.y
-            cur = child
+        cbuf = ctypes.create_unicode_buffer(64)
+        rc_child = RECT()
+        for _ in range(16):
+            child = user32.GetWindow(cur, GW_CHILD)
+            found = 0
+            while child:
+                if user32.IsWindowVisible(child) and user32.IsWindowEnabled(child):
+                    ex_style = user32.GetWindowLongW(child, GWL_EXSTYLE)
+                    if not (ex_style & WS_EX_TRANSPARENT):
+                        if user32.GetWindowRect(child, ctypes.byref(rc_child)):
+                            if rc_child.left <= sx < rc_child.right and rc_child.top <= sy < rc_child.bottom:
+                                user32.GetClassNameW(child, cbuf, 64)
+                                # Skip Win32 GroupBox containers (BS_GROUPBOX) which are click-transparent
+                                if cbuf.value == "Button" and (user32.GetWindowLongW(child, GWL_STYLE) & 0xF) == BS_GROUPBOX:
+                                    child = user32.GetWindow(child, GW_HWNDNEXT)
+                                    continue
+                                found = int(child)
+                                break
+                child = user32.GetWindow(child, GW_HWNDNEXT)
+            if not found or found == cur:
+                break
+            cur = found
         pt = POINT(sx, sy)
         user32.ScreenToClient(cur, ctypes.byref(pt))
         return root, cur, pt.x, pt.y
@@ -1126,12 +1165,35 @@ class AgentPod:
             attach_input_desktop()
             vk, ctrl, shift, alt = parse_hotkey(combo)
             target = self._target_for_keys(hwnd, prefer_root_for_chrome=True)
-            # Ensure the owning window is virtually active (critical for newly launched Chrome/Electron)
-            if int(self.shm.active_hwnd) != target and user32.IsWindow(target):
-                self.focus_window(target, target)
-            else:
-                user32.SendNotifyMessageW(target, WM_NCACTIVATE, 1, 0)
-                user32.SendNotifyMessageW(target, WM_ACTIVATE, WA_ACTIVE, 0)
+            root = int(user32.GetAncestor(target, GA_ROOT) or target)
+            if not user32.IsWindow(root):
+                root = target
+            # Ensure the owning TOP-LEVEL window is virtually active without ever deactivating
+            # the parent dialog when `target` is a child control (e.g. Address Bar or File name Edit).
+            if int(self.shm.active_hwnd) != root and user32.IsWindow(root):
+                self.focus_window(root, target)
+
+            # Native Win32 Edit controls rely on kernel TranslateMessage for Ctrl+A/C/V/X/Z,
+            # which does not consult SbieDll's user-mode GetKeyState hook; dispatch directly.
+            if ctrl and not shift and not alt and user32.IsWindow(target):
+                cbuf = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(target, cbuf, 64)
+                if cbuf.value == "Edit" or cbuf.value.startswith("RichEdit"):
+                    if vk == ord("A"):
+                        user32.PostMessageW(target, EM_SETSEL, 0, -1)
+                        return {"ok": True, "target": hex(target), "combo": combo}
+                    if vk == ord("C"):
+                        user32.PostMessageW(target, WM_COPY, 0, 0)
+                        return {"ok": True, "target": hex(target), "combo": combo}
+                    if vk == ord("V"):
+                        user32.PostMessageW(target, WM_PASTE, 0, 0)
+                        return {"ok": True, "target": hex(target), "combo": combo}
+                    if vk == ord("X"):
+                        user32.PostMessageW(target, WM_CUT, 0, 0)
+                        return {"ok": True, "target": hex(target), "combo": combo}
+                    if vk == ord("Z"):
+                        user32.PostMessageW(target, WM_UNDO, 0, 0)
+                        return {"ok": True, "target": hex(target), "combo": combo}
 
             try:
                 if ctrl:
