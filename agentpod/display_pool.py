@@ -64,6 +64,16 @@ class POINTL(ctypes.Structure):
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
 
 
+class MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+        ("szDevice", wintypes.WCHAR * 32),
+    ]
+
+
 class DEVMODEW(ctypes.Structure):
     _fields_ = [
         ("dmDeviceName", wintypes.WCHAR * 32),
@@ -135,6 +145,13 @@ _user32.ChangeDisplaySettingsExW.argtypes = [
     wintypes.LPCWSTR, ctypes.POINTER(DEVMODEW), wintypes.HWND, wintypes.DWORD, ctypes.c_void_p
 ]
 _user32.ChangeDisplaySettingsExW.restype = wintypes.LONG
+_MONITORENUMPROC = ctypes.WINFUNCTYPE(
+    wintypes.BOOL, wintypes.HANDLE, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+)
+_user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), _MONITORENUMPROC, wintypes.LPARAM]
+_user32.EnumDisplayMonitors.restype = wintypes.BOOL
+_user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFOEXW)]
+_user32.GetMonitorInfoW.restype = wintypes.BOOL
 
 CDS_UPDATEREGISTRY = 0x00000001
 CDS_GLOBAL = 0x00000008
@@ -203,7 +220,31 @@ class TileSlot:
         }
 
 
+def _get_monitor_work_rects() -> dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]]:
+    """Return {DEVICE_NAME_UPPER: ((mx, my, mw, mh), (wx, wy, ww, wh))} from EnumDisplayMonitors/rcWork."""
+    result: dict[str, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]] = {}
+
+    def _cb(hmon, _hdc, _lprect, _lparam):
+        mi = MONITORINFOEXW()
+        mi.cbSize = ctypes.sizeof(mi)
+        if _user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            m, w = mi.rcMonitor, mi.rcWork
+            mw = max(1, m.right - m.left)
+            mh = max(1, m.bottom - m.top)
+            ww = max(1, w.right - w.left)
+            wh = max(1, w.bottom - w.top)
+            result[mi.szDevice.upper()] = ((m.left, m.top, mw, mh), (w.left, w.top, ww, wh))
+        return True
+
+    try:
+        _user32.EnumDisplayMonitors(None, None, _MONITORENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    return result
+
+
 def list_active_displays() -> list[dict]:
+    work_map = _get_monitor_work_rects()
     displays = []
     idx = 0
     while True:
@@ -218,15 +259,31 @@ def list_active_displays() -> list[dict]:
         dm.dmSize = ctypes.sizeof(DEVMODEW)
         if not _user32.EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
             continue
+        px, py = int(dm.dmPosition.x), int(dm.dmPosition.y)
+        pw, ph = int(dm.dmPelsWidth), int(dm.dmPelsHeight)
+        wx, wy, ww, wh = px, py, pw, ph
+        wm = work_map.get(dd.DeviceName.upper())
+        if wm is not None:
+            (mx, my, mw, mh), (rx, ry, rw, rh) = wm
+            sx = pw / mw if mw > 0 else 1.0
+            sy = ph / mh if mh > 0 else 1.0
+            wx = px + int(round((rx - mx) * sx))
+            wy = py + int(round((ry - my) * sy))
+            ww = max(1, min(pw - (wx - px), int(round(rw * sx))))
+            wh = max(1, min(ph - (wy - py), int(round(rh * sy))))
         displays.append({
             "name": dd.DeviceName,
             "adapter": dd.DeviceString,
             "primary": bool(dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE),
             "is_virtual": ("USB Mobile Monitor" in dd.DeviceString) or ("Virtual" in dd.DeviceString),
-            "x": int(dm.dmPosition.x),
-            "y": int(dm.dmPosition.y),
-            "w": int(dm.dmPelsWidth),
-            "h": int(dm.dmPelsHeight),
+            "x": px,
+            "y": py,
+            "w": pw,
+            "h": ph,
+            "work_x": wx,
+            "work_y": wy,
+            "work_w": ww,
+            "work_h": wh,
         })
     return displays
 
@@ -320,16 +377,20 @@ class DisplayPool:
             moved_notifications: list[tuple[str, TileSlot]] = []
 
             for m_idx, mon in enumerate(virtuals, start=1):
-                cols = max(1, min(2, mon["w"] // self.min_tile_w))
-                rows = max(1, min(2, mon["h"] // self.min_tile_h))
-                tw = mon["w"] // cols
-                th = mon["h"] // rows
+                wx = mon.get("work_x", mon["x"])
+                wy = mon.get("work_y", mon["y"])
+                ww = mon.get("work_w", mon["w"])
+                wh = mon.get("work_h", mon["h"])
+                cols = max(1, min(2, ww // self.min_tile_w))
+                rows = max(1, min(2, wh // self.min_tile_h))
+                tw = ww // cols
+                th = wh // rows
                 mon_key = mon["name"].upper()
                 for r in range(rows):
                     for c in range(cols):
                         slot_id = f"M{m_idx}_T{r}{c}"
-                        nx = mon["x"] + c * tw
-                        ny = mon["y"] + r * th
+                        nx = wx + c * tw
+                        ny = wy + r * th
                         key = (mon_key, r, c)
                         existing = self._slot_by_key.get(key)
                         if existing is not None:
