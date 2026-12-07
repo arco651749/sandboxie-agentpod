@@ -306,14 +306,15 @@ class AgentPod:
         self.shm_plane = PodSharedMemory(box_name, mon_rect=slot.rect(), hide_taskbar=False)
 
     def _check_actor(self, source: str = "agent"):
-        """Per-Pod human priority arbiter: pausing THIS Pod never blocks any other Pod."""
+        """Per-Pod human priority arbiter: human operates ONLY when explicit takeover (`human_locked`)
+        is active; pausing THIS Pod never blocks any other Pod."""
         if source == "human":
+            if not self.human_locked:
+                raise RuntimeError(f"VIEW_ONLY: Pod {self.pod_id} is in view-only mode; click Takeover first.")
             self.last_human_input_ts = time.time()
             return
         if self.human_locked:
             raise RuntimeError(f"PAUSED_BY_HUMAN: Pod {self.pod_id} is manually locked for human takeover in Sidecar.")
-        if (time.time() - self.last_human_input_ts) < 3.0:
-            raise RuntimeError(f"PAUSED_BY_HUMAN: Human interacted with Pod {self.pod_id} <3s ago; AI yielding.")
 
     def set_human_lock(self, locked: bool) -> dict:
         with self._lock:
@@ -339,7 +340,7 @@ class AgentPod:
                 "work_dir": self.work_dir,
                 "sandbox_root": self.sandbox_root,
                 "human_locked": self.human_locked,
-                "human_active": self.human_locked or ((time.time() - self.last_human_input_ts) < 3.0),
+                "human_active": self.human_locked,
                 "created_at": self.created_at,
                 "window_count": len(wins),
                 "fg_hwnd": hex(int(self.shm.fg_hwnd)),

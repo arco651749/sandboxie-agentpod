@@ -22,7 +22,7 @@
       </div>
       <div class="top-right">
         <button id="btnQuality" class="btn" title="切換串流畫質 (1080p / 720p)" aria-label="切換串流畫質">1080p</button>
-        <button id="btnHumanLock" class="btn" title="鎖定此 Pod 給人類操作（不影響其他 Pod 的 AI）" aria-label="切換人工接管鎖定" aria-pressed="false">✋ 接管</button>
+        <button id="btnHumanLock" class="btn" title="點擊切換人工接管（預設為純觀看模式；接管後才可點擊與輸入，並暫停此 Pod 的 AI）" aria-label="切換人工接管鎖定" aria-pressed="false">✋ 接管</button>
         <button id="btnAnnotateToggle" class="btn primary" title="凍結畫面並畫框／箭頭標註給 AI (Ctrl+Shift+A)" aria-label="切換凍結截圖標註模式" aria-pressed="false">📸 標註</button>
         <button id="btnRefresh" class="btn icon-btn" title="重新整理 Pod 清單" aria-label="重新整理 Pod 清單">↻</button>
       </div>
@@ -49,7 +49,7 @@
             <div class="empty-title">尚無選中的 AgentPod</div>
             <div class="empty-sub">請點左上角 <b>+ Pod</b> 建立沙盒，或由 AI Agent 透過 MCP 建立後自動出現。</div>
           </div>
-          <div id="takeoverBanner" class="takeover-banner hidden">✋ 人工接管鎖定中（僅暫停此 Pod 的 AI，其餘 Pod 照常運行）</div>
+          <div id="takeoverBanner" class="takeover-banner hidden">🎮 人工接管中 — 可自由點擊與輸入（此 Pod 的 AI 已暫停，結束請再點右上角「🔒 接管中」）</div>
         </div>
       </div>
 

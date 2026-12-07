@@ -28,6 +28,10 @@
   const emptyHint = document.getElementById('emptyHint');
   const takeoverBanner = document.getElementById('takeoverBanner');
   const quickTextInput = document.getElementById('quickTextInput');
+  const btnQuickPaste = document.getElementById('btnQuickPaste');
+  const btnQuickEnter = document.getElementById('btnQuickEnter');
+  const btnKeyCtrlL = document.getElementById('btnKeyCtrlL');
+  const btnKeyEsc = document.getElementById('btnKeyEsc');
   const filesDrawer = document.getElementById('filesDrawer');
 
   let pods = [];
@@ -214,10 +218,18 @@
               wsBackend = msg.backend || 'dxgi';
               fpsBadge.textContent = `LIVE · ${wsBackend.toUpperCase()}`;
             } else if (msg.event === 'human_lock' && msg.data?.ok) {
-              const p = currentPod();
-              if (p && p.pod_id === msg.data.pod_id) {
+              const p = pods.find((x) => x.pod_id === msg.data.pod_id);
+              if (p) {
                 p.human_locked = msg.data.human_locked;
-                updateInfoStrip();
+                if (p.pod_id === selectedPodId) {
+                  updateInfoStrip();
+                  if (p.human_locked) {
+                    focusImeSink();
+                    showToast('🎮 已接管畫面（AI 已暫停，可自由點擊與輸入）', 2200);
+                  } else {
+                    showToast('👁 已結束接管，控制權交還給 AI（純觀看模式）', 2200);
+                  }
+                }
               }
             } else if (msg.event === 'pod_closed') {
               if (msg.pod_id === selectedPodId) {
@@ -271,6 +283,23 @@
     showToast,
   });
 
+  function isTakeoverActive() {
+    const p = currentPod();
+    return Boolean(p && p.human_locked);
+  }
+
+  function syncInteractiveControls(canControl) {
+    streamCanvas.classList.toggle('takeover-active', canControl);
+    for (const el of [quickTextInput, btnQuickPaste, btnQuickEnter, btnKeyCtrlL, btnKeyEsc]) {
+      if (el) el.disabled = !canControl;
+    }
+    if (quickTextInput) {
+      quickTextInput.placeholder = canControl
+        ? '輸入中文／英文／網址按 Enter 即刻透過 Pod 獨立剪貼簿貼上...'
+        : '👁 觀看模式中 — 請先點右上角「✋ 接管」再點擊畫面或輸入文字';
+    }
+  }
+
   function updateInfoStrip() {
     const p = currentPod();
     if (!p) {
@@ -279,21 +308,25 @@
       btnHumanLock.classList.remove('locked');
       btnHumanLock.textContent = '✋ 接管';
       btnHumanLock.setAttribute('aria-pressed', 'false');
+      syncInteractiveControls(false);
       return;
     }
     const r = p.slot?.rect || [0, 0, 0, 0];
     const title = p.windows?.[0]?.title || '(尚無可見視窗)';
-    podMeta.textContent = `${p.box_name} | ${p.slot?.slot_id} (${r[2]}x${r[3]}) | ${title}`;
+    const modeTag = p.human_locked ? '🎮 接管中' : '👁 觀看中';
+    podMeta.textContent = `${modeTag} | ${p.box_name} | ${p.slot?.slot_id} (${r[2]}x${r[3]}) | ${title}`;
     if (p.human_locked) {
       takeoverBanner.classList.remove('hidden');
       btnHumanLock.classList.add('locked');
       btnHumanLock.textContent = '🔒 接管中';
       btnHumanLock.setAttribute('aria-pressed', 'true');
+      syncInteractiveControls(true);
     } else {
       takeoverBanner.classList.add('hidden');
       btnHumanLock.classList.remove('locked');
       btnHumanLock.textContent = '✋ 接管';
       btnHumanLock.setAttribute('aria-pressed', 'false');
+      syncInteractiveControls(false);
     }
   }
 
@@ -484,10 +517,10 @@
     }
   }
 
-  // Clicking anywhere in canvasStage (even black letterbox) forwards focus to imeSink
-  canvasStage.addEventListener('focus', focusImeSink);
+  // Clicking anywhere in canvasStage (even black letterbox) forwards focus to imeSink when in Takeover
+  canvasStage.addEventListener('focus', () => { if (isTakeoverActive()) focusImeSink(); });
   canvasStage.addEventListener('pointerdown', (ev) => {
-    if (ev.target === canvasStage && !annotator.isAnnotating() && selectedPodId) {
+    if (ev.target === canvasStage && !annotator.isAnnotating() && selectedPodId && isTakeoverActive()) {
       focusImeSink();
     }
   });
@@ -497,6 +530,10 @@
   streamCanvas.addEventListener('pointerdown', (ev) => {
     if (annotator.isAnnotating() || !selectedPodId) return;
     ev.preventDefault();
+    if (!isTakeoverActive()) {
+      showToast('👁 目前為觀看模式，請先點右上角「✋ 接管」再操作畫面', 2000);
+      return;
+    }
     focusImeSink();
     try { streamCanvas.setPointerCapture(ev.pointerId); } catch {}
     const { u, v } = eventToUV(ev);
@@ -510,7 +547,7 @@
   });
 
   streamCanvas.addEventListener('pointermove', (ev) => {
-    if (annotator.isAnnotating() || !selectedPodId) return;
+    if (annotator.isAnnotating() || !selectedPodId || !isTakeoverActive()) return;
     const now = performance.now();
     const minInterval = wsConnected ? 16 : (activeButtons.size ? 35 : 999999);
     if (now - lastMoveSentAt < minInterval) return;
@@ -549,7 +586,7 @@
   window.addEventListener('blur', releaseAllHeldButtons);
 
   streamCanvas.addEventListener('wheel', (ev) => {
-    if (annotator.isAnnotating() || !selectedPodId) return;
+    if (annotator.isAnnotating() || !selectedPodId || !isTakeoverActive()) return;
     if (ev.deltaY === 0) return; // Ignore pure horizontal wheel events
     ev.preventDefault();
     const { u, v } = eventToUV(ev);
@@ -596,6 +633,7 @@
   function handleCanvasKeydown(ev) {
     if (annotator.isAnnotating() || !selectedPodId) return;
     if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === 'a') return;
+    if (!isTakeoverActive()) return;
     // Allow OS Chinese/CJK IME (Bopomofo/Pinyin/Cangjie) to compose freely!
     if (ev.isComposing || imeComposing || ev.key === 'Process' || ev.keyCode === 229) return;
     if (['Control', 'Shift', 'Alt', 'Meta'].includes(ev.key)) return;
@@ -639,14 +677,14 @@
       // Only trust ev.data (empty on Esc cancel so unfinished Bopomofo never leaks into Pod!)
       const committed = typeof ev.data === 'string' ? ev.data : '';
       imeSink.value = '';
-      if (committed) sendTextToPod(committed);
+      if (committed && isTakeoverActive()) sendTextToPod(committed);
     });
     imeSink.addEventListener('input', () => {
       if (imeComposing) return;
       const val = imeSink.value;
       if (val) {
         imeSink.value = '';
-        sendTextToPod(val);
+        if (isTakeoverActive()) sendTextToPod(val);
       }
     });
     imeSink.addEventListener('blur', () => {
@@ -728,11 +766,18 @@
     const p = currentPod();
     if (!p) return;
     const nextLock = !p.human_locked;
+    if (!nextLock) releaseAllHeldButtons();
     if (!wsSend({ action: 'human_lock', pod_id: p.pod_id, locked: nextLock })) {
       const res = await daemonApi('POST', `/pods/${encodeURIComponent(p.pod_id)}/human-lock`, { locked: nextLock });
       if (res?.ok) {
         p.human_locked = res.human_locked;
         updateInfoStrip();
+        if (p.human_locked) {
+          focusImeSink();
+          showToast('🎮 已接管畫面（AI 已暫停，可自由點擊與輸入）', 2200);
+        } else {
+          showToast('👁 已結束接管，控制權交還給 AI（純觀看模式）', 2200);
+        }
       }
     }
   });
@@ -740,6 +785,10 @@
   btnRefresh.addEventListener('click', refreshPods);
 
   function sendQuickPaste() {
+    if (!isTakeoverActive()) {
+      showToast('👁 請先點右上角「✋ 接管」再輸入文字', 2000);
+      return;
+    }
     const txt = quickTextInput.value;
     if (!txt || !selectedPodId) return;
     quickTextInput.value = '';
@@ -749,27 +798,27 @@
     }
   }
 
-  document.getElementById('btnQuickPaste').addEventListener('click', sendQuickPaste);
+  if (btnQuickPaste) btnQuickPaste.addEventListener('click', sendQuickPaste);
   quickTextInput.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' && !ev.isComposing) {
       ev.preventDefault();
       sendQuickPaste();
     }
   });
-  document.getElementById('btnQuickEnter').addEventListener('click', () => {
-    if (!selectedPodId) return;
+  if (btnQuickEnter) btnQuickEnter.addEventListener('click', () => {
+    if (!selectedPodId || !isTakeoverActive()) return;
     if (!wsSend({ action: 'hotkey', pod_id: selectedPodId, combo: 'enter', source: 'human' })) {
       daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/hotkey`, { combo: 'enter', source: 'human' });
     }
   });
-  document.getElementById('btnKeyCtrlL').addEventListener('click', () => {
-    if (!selectedPodId) return;
+  if (btnKeyCtrlL) btnKeyCtrlL.addEventListener('click', () => {
+    if (!selectedPodId || !isTakeoverActive()) return;
     if (!wsSend({ action: 'hotkey', pod_id: selectedPodId, combo: 'ctrl+l', source: 'human' })) {
       daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/hotkey`, { combo: 'ctrl+l', source: 'human' });
     }
   });
-  document.getElementById('btnKeyEsc').addEventListener('click', () => {
-    if (!selectedPodId) return;
+  if (btnKeyEsc) btnKeyEsc.addEventListener('click', () => {
+    if (!selectedPodId || !isTakeoverActive()) return;
     if (!wsSend({ action: 'hotkey', pod_id: selectedPodId, combo: 'esc', source: 'human' })) {
       daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/hotkey`, { combo: 'esc', source: 'human' });
     }
