@@ -238,6 +238,16 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
+# Opt the AgentPod Python process into Per-Monitor V2 DPI Awareness (-4) immediately so
+# mixed-DPI setups (e.g. 175% primary display + 100% virtual display) never suffer
+# coordinate virtualization in GetWindowRect / ScreenToClient / EnumDisplayMonitors.
+try:
+    user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_ssize_t]
+    user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+    user32.SetProcessDpiAwarenessContext(-4)  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+except Exception:
+    pass
+
 advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
     wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.ULONG)
 ]

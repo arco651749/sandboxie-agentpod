@@ -293,6 +293,7 @@ class AgentPod:
         self._last_uia_ts: float = 0.0
         self._hidden_hwnds: set[int] = set()
         self._drag_target_hwnd: int = 0
+        self._activated_root: int = 0
         self._win_cache: list[dict] = []
         self._win_cache_ts: float = 0.0
         self.human_locked: bool = False
@@ -762,8 +763,17 @@ class AgentPod:
             target_focus = focus_child if (focus_child and user32.IsWindow(focus_child)) else raw
             prev_fg = int(self.shm.fg_hwnd)
             prev_focus = int(self.shm.focus_hwnd)
+            already_activated = (self._activated_root == root and prev_fg == root)
 
-            if prev_fg == root and prev_focus == target_focus:
+            if already_activated and prev_focus == target_focus:
+                # Top-level rendered windows (Firefox / Chrome / Electron) have no Win32 child Edit
+                # controls to disrupt, and Windows may have sent WM_ACTIVATE(WA_INACTIVE) after
+                # background SW_SHOWNOACTIVATE launch; re-assert active+focus so browser user-gesture
+                # gates (such as <input type="file"> file pickers) never silently block clicks.
+                if target_focus == root:
+                    user32.SendNotifyMessageW(root, WM_NCACTIVATE, 1, 0)
+                    user32.SendNotifyMessageW(root, WM_ACTIVATE, WA_ACTIVE, 0)
+                    user32.SendNotifyMessageW(root, WM_SETFOCUS, 0, 0)
                 return {"ok": True, "hwnd": hex(root), "focus_hwnd": hex(target_focus), "cached": True}
 
             self.shm.fg_hwnd = root
@@ -775,13 +785,14 @@ class AgentPod:
             if prev_focus_valid and prev_focus != target_focus:
                 user32.SendNotifyMessageW(prev_focus, WM_KILLFOCUS, target_focus, 0)
 
-            if prev_fg != root:
-                if prev_fg and user32.IsWindow(prev_fg):
+            if not already_activated:
+                if prev_fg and prev_fg != root and user32.IsWindow(prev_fg):
                     user32.SendNotifyMessageW(prev_fg, WM_ACTIVATE, WA_INACTIVE, root)
                     user32.SendNotifyMessageW(prev_fg, WM_NCACTIVATE, 0, 0)
                 user32.SetWindowPos(root, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
                 user32.SendNotifyMessageW(root, WM_NCACTIVATE, 1, 0)
-                user32.SendNotifyMessageW(root, WM_ACTIVATE, WA_ACTIVE, prev_fg)
+                user32.SendNotifyMessageW(root, WM_ACTIVATE, WA_ACTIVE, prev_fg if prev_fg != root else 0)
+                self._activated_root = root
 
             user32.SendNotifyMessageW(target_focus, WM_SETFOCUS, prev_focus if prev_focus_valid else 0, 0)
             return {"ok": True, "hwnd": hex(root), "focus_hwnd": hex(target_focus)}
