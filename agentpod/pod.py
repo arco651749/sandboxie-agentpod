@@ -72,8 +72,53 @@ from .shm import (
 )
 
 START_EXE = r"C:\Program Files\Sandboxie-Plus\Start.exe"
+SBIEDLL_PATH = r"C:\Program Files\Sandboxie-Plus\SbieDll.dll"
 DEFAULT_CHROME_EXE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 DEFAULT_WORK_ROOT = os.environ.get("AGENTPOD_WORK_ROOT", r"D:\AgentPod_Work")
+
+_sbie_dll = None
+_sbie_dll_tried = False
+_pid_box_cache: dict[int, tuple[str, float]] = {}
+
+
+def _query_pid_box(pid: int) -> str:
+    """Query Sandboxie driver via SbieDll for the box name owning `pid` (empty if unsandboxed)."""
+    global _sbie_dll, _sbie_dll_tried
+    if not pid:
+        return ""
+    now = time.time()
+    cached = _pid_box_cache.get(pid)
+    if cached is not None and (now - cached[1]) < 5.0:
+        return cached[0]
+    if not _sbie_dll_tried:
+        _sbie_dll_tried = True
+        try:
+            if os.path.isfile(SBIEDLL_PATH):
+                dll = ctypes.WinDLL(SBIEDLL_PATH)
+                dll.SbieApi_QueryProcess.argtypes = [
+                    ctypes.c_void_p,
+                    wintypes.LPWSTR,
+                    wintypes.LPWSTR,
+                    wintypes.LPWSTR,
+                    ctypes.POINTER(wintypes.ULONG),
+                ]
+                dll.SbieApi_QueryProcess.restype = wintypes.LONG
+                _sbie_dll = dll
+        except Exception:
+            _sbie_dll = None
+    box = ""
+    if _sbie_dll is not None:
+        try:
+            buf = ctypes.create_unicode_buffer(64)
+            rc = _sbie_dll.SbieApi_QueryProcess(ctypes.c_void_p(pid), buf, None, None, None)
+            if rc == 0:
+                box = buf.value
+        except Exception:
+            box = ""
+    if len(_pid_box_cache) > 1024:
+        _pid_box_cache.clear()
+    _pid_box_cache[pid] = (box, now)
+    return box
 
 _SAFE_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_HOST_PROFILE_RE = re.compile(r"^[A-Za-z0-9 ._()-]{1,128}$")
@@ -639,24 +684,33 @@ class AgentPod:
                 cbuf = ctypes.create_unicode_buffer(256)
                 user32.GetClassNameW(hwnd, cbuf, 256)
                 cls = cbuf.value
-                if not cls.startswith(prefix):
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if cls.startswith(prefix):
+                    clean_cls = cls[len(prefix):]
+                elif cls.startswith("#"):
+                    # Built-in Windows atom classes (e.g. #32770 File Open/Save dialogs,
+                    # MessageBox, #32768 menus) are not prefixed by Sandboxie; verify ownership
+                    # strictly via the Sandboxie driver's SbieApi_QueryProcess(pid).
+                    if _query_pid_box(int(pid.value)).lower() != self.box_name.lower():
+                        return True
+                    clean_cls = cls
+                else:
                     return True
                 rc = RECT()
                 user32.GetWindowRect(hwnd, ctypes.byref(rc))
                 w = rc.right - rc.left
                 h = rc.bottom - rc.top
-                if w < 50 or h < 30:
+                if w < 50 or h < 20:
                     return True
                 tbuf = ctypes.create_unicode_buffer(256)
                 user32.GetWindowTextW(hwnd, tbuf, 256)
-                pid = wintypes.DWORD(0)
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                 results.append({
                     "hwnd": hex(hwnd),
                     "hwnd_int": int(hwnd),
                     "pid": int(pid.value),
                     "title": tbuf.value,
-                    "class": cls[len(prefix):],
+                    "class": clean_cls,
                     "rect": [rc.left, rc.top, rc.right, rc.bottom],
                     "width": w,
                     "height": h,
@@ -666,7 +720,8 @@ class AgentPod:
             user32.EnumWindows(EnumWindowsProc(cb), 0)
             if self.hide_taskbar:
                 for w in results:
-                    self._maybe_hide_taskbar(w["hwnd_int"])
+                    if not w["class"].startswith("#"):
+                        self._maybe_hide_taskbar(w["hwnd_int"])
             self._win_cache = results
             self._win_cache_ts = time.time()
             return results
