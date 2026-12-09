@@ -208,14 +208,33 @@ window.initAgentPodAnnotator = function initAgentPodAnnotator(opts) {
   annotCanvas.addEventListener('pointerup', endDraw);
   annotCanvas.addEventListener('pointercancel', endDraw);
 
-  function mergePngBase64() {
+  function renderMergedCanvas() {
     const merged = document.createElement('canvas');
     merged.width = streamCanvas.width;
     merged.height = streamCanvas.height;
     const mctx = merged.getContext('2d');
     mctx.drawImage(streamCanvas, 0, 0);
     for (const cmd of commands) renderCommand(mctx, cmd);
-    return merged.toDataURL('image/png');
+    return merged;
+  }
+
+  function canvasToPngBlob(canvas) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('PNG 編碼失敗'))), 'image/png');
+    });
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('讀取 PNG Blob 失敗'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function mergePngBase64() {
+    return renderMergedCanvas().toDataURL('image/png');
   }
 
   async function sidecarFetch(path, body) {
@@ -235,9 +254,9 @@ window.initAgentPodAnnotator = function initAgentPodAnnotator(opts) {
     return await r.json();
   }
 
-  async function saveImage(copyToClipboard) {
+  async function saveImage(copyToClipboard, precomputedBase64 = null) {
     const podCtx = getPodContext();
-    const base64 = mergePngBase64();
+    const base64 = precomputedBase64 || mergePngBase64();
     const payload = {
       base64,
       podId: podCtx.podId || 'agentpod',
@@ -246,6 +265,58 @@ window.initAgentPodAnnotator = function initAgentPodAnnotator(opts) {
     };
     const endpoint = copyToClipboard ? '/api/copy-image-to-clipboard' : '/api/save-annotated-image';
     return await sidecarFetch(endpoint, payload);
+  }
+
+  let copying = false;
+  const btnAnnotCopy = document.getElementById('btnAnnotCopy');
+
+  async function copyAnnotatedToClipboard() {
+    if (copying || !streamCanvas.width || !streamCanvas.height) return;
+    copying = true;
+    const origLabel = btnAnnotCopy ? btnAnnotCopy.textContent : '';
+    if (btnAnnotCopy) {
+      btnAnnotCopy.disabled = true;
+      btnAnnotCopy.textContent = '⏳ 複製中...';
+    }
+    try {
+      const merged = renderMergedCanvas();
+      const blobPromise = canvasToPngBlob(merged);
+      let copied = false;
+
+      // Fast path: Chromium native Clipboard API (zero PowerShell spawn, ~30-80ms)
+      if (navigator.clipboard && window.ClipboardItem) {
+        try {
+          const item = new ClipboardItem({ 'image/png': blobPromise });
+          await navigator.clipboard.write([item]);
+          copied = true;
+          showToast('📋 已複製標註截圖，可直接 Ctrl+V 貼上');
+
+          // Fire-and-forget background archive reusing the exact same PNG blob (no double encode)
+          blobPromise
+            .then(blobToDataUrl)
+            .then((b64) => saveImage(false, b64))
+            .catch(() => {});
+        } catch (err) {
+          console.warn('[AgentPod] Native clipboard.write failed, falling back to Sidecar PowerShell:', err);
+        }
+      }
+
+      // Fallback path: Sidecar PowerShell clipboard API
+      if (!copied) {
+        const b64 = await blobPromise.then(blobToDataUrl);
+        const res = await saveImage(true, b64);
+        if (res?.ok) showToast(`📋 已複製標註截圖：${res.name}`);
+        else showToast(`複製失敗：${res?.error || 'unknown'}`);
+      }
+    } catch (e) {
+      showToast(`複製錯誤：${e.message}`);
+    } finally {
+      copying = false;
+      if (btnAnnotCopy) {
+        btnAnnotCopy.disabled = false;
+        btnAnnotCopy.textContent = origLabel || '📋 複製';
+      }
+    }
   }
 
   function encodeFileUriPath(winPath) {
@@ -287,15 +358,7 @@ window.initAgentPodAnnotator = function initAgentPodAnnotator(opts) {
     });
   });
 
-  document.getElementById('btnAnnotCopy').addEventListener('click', async () => {
-    try {
-      const res = await saveImage(true);
-      if (res?.ok) showToast(`已複製標註截圖：${res.name}`);
-      else showToast(`複製失敗：${res?.error || 'unknown'}`);
-    } catch (e) {
-      showToast(`複製錯誤：${e.message}`);
-    }
-  });
+  if (btnAnnotCopy) btnAnnotCopy.addEventListener('click', copyAnnotatedToClipboard);
 
   document.getElementById('btnAnnotSend').addEventListener('click', () => {
     askPopover.classList.remove('hidden');
@@ -371,6 +434,11 @@ window.initAgentPodAnnotator = function initAgentPodAnnotator(opts) {
     if (active && !inTextField && ev.ctrlKey && !ev.shiftKey && ev.key.toLowerCase() === 'z') {
       ev.preventDefault();
       undo();
+      return;
+    }
+    if (active && !inTextField && ev.ctrlKey && !ev.shiftKey && ev.key.toLowerCase() === 'c') {
+      ev.preventDefault();
+      copyAnnotatedToClipboard();
     }
   });
 
