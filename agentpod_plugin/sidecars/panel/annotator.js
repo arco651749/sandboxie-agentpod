@@ -84,11 +84,59 @@ window.initAgentPodAnnotator = function initAgentPodAnnotator(opts) {
     }
   }
 
+  function drawCropOverlay(c, cmd) {
+    const rx = Math.round(Math.min(cmd.x1, cmd.x2));
+    const ry = Math.round(Math.min(cmd.y1, cmd.y2));
+    const rw = Math.round(Math.abs(cmd.x2 - cmd.x1));
+    const rh = Math.round(Math.abs(cmd.y2 - cmd.y1));
+    const cw = annotCanvas.width;
+    const ch = annotCanvas.height;
+
+    c.save();
+    // Dim outside the selected crop box using even-odd fill rule
+    c.fillStyle = 'rgba(0, 0, 0, 0.48)';
+    c.beginPath();
+    c.rect(0, 0, cw, ch);
+    c.rect(rx, ry, rw, rh);
+    c.fill('evenodd');
+
+    // Crisp dashed selection border
+    const bw = Math.max(2, Math.round(cw / 900));
+    const fits1to1 = Math.max(rw, rh) <= 1024;
+    c.strokeStyle = fits1to1 ? '#34d399' : '#f59e0b';
+    c.lineWidth = bw;
+    c.setLineDash([bw * 4, bw * 2]);
+    c.strokeRect(rx + bw / 2, ry + bw / 2, Math.max(0, rw - bw), Math.max(0, rh - bw));
+    c.setLineDash([]);
+
+    // Live pixel dimension pill so user knows if crop stays 1:1 (<=1024px) in chat
+    if (rw >= 16 && rh >= 16) {
+      const fontSize = Math.max(14, Math.round(cw / 75));
+      c.font = `600 ${fontSize}px ui-monospace, Consolas, monospace`;
+      const label = fits1to1 ? `${rw}×${rh} px (1:1 清晰)` : `${rw}×${rh} px (>1024)`;
+      const padX = Math.round(fontSize * 0.55);
+      const padY = Math.round(fontSize * 0.35);
+      const tw = Math.ceil(c.measureText(label).width) + padX * 2;
+      const th = fontSize + padY * 2;
+      const lx = Math.max(4, Math.min(cw - tw - 4, rx));
+      const ly = ry >= th + 8 ? ry - th - 6 : Math.min(ch - th - 4, ry + rh + 6);
+      c.fillStyle = 'rgba(15, 17, 23, 0.9)';
+      c.fillRect(lx, ly, tw, th);
+      c.fillStyle = fits1to1 ? '#34d399' : '#fbbf24';
+      c.textBaseline = 'top';
+      c.fillText(label, lx + padX, ly + padY);
+    }
+    c.restore();
+  }
+
   function redrawAll() {
     if (!annotCanvas.width || !annotCanvas.height) return;
     ctx.clearRect(0, 0, annotCanvas.width, annotCanvas.height);
     for (const cmd of commands) renderCommand(ctx, cmd);
-    if (activeCmd) renderCommand(ctx, activeCmd);
+    if (activeCmd) {
+      if (activeCmd.tool === 'crop') drawCropOverlay(ctx, activeCmd);
+      else renderCommand(ctx, activeCmd);
+    }
   }
 
   function undo() {
@@ -193,29 +241,50 @@ window.initAgentPodAnnotator = function initAgentPodAnnotator(opts) {
       try { annotCanvas.releasePointerCapture(ev.pointerId); } catch {}
     }
     if (activeCmd) {
+      const finished = activeCmd;
+      activeCmd = null;
+      if (finished.tool === 'crop') {
+        const rx = Math.max(0, Math.round(Math.min(finished.x1, finished.x2)));
+        const ry = Math.max(0, Math.round(Math.min(finished.y1, finished.y2)));
+        const rw = Math.min(annotCanvas.width - rx, Math.round(Math.abs(finished.x2 - finished.x1)));
+        const rh = Math.min(annotCanvas.height - ry, Math.round(Math.abs(finished.y2 - finished.y1)));
+        redrawAll();
+        if (rw >= 16 && rh >= 16) {
+          copyAnnotatedToClipboard({ x: rx, y: ry, w: rw, h: rh });
+        } else {
+          showToast('裁切範圍太小，請拖曳框選要放大的區域', 1800);
+        }
+        return;
+      }
       const valid =
-        activeCmd.tool === 'pen'
-          ? activeCmd.points.length > 0
-          : Math.hypot(activeCmd.x2 - activeCmd.x1, activeCmd.y2 - activeCmd.y1) >= 4;
+        finished.tool === 'pen'
+          ? finished.points.length > 0
+          : Math.hypot(finished.x2 - finished.x1, finished.y2 - finished.y1) >= 4;
       if (valid) {
-        commands.push(activeCmd);
+        commands.push(finished);
         if (commands.length > MAX_HISTORY) commands.shift();
       }
-      activeCmd = null;
       redrawAll();
     }
   }
   annotCanvas.addEventListener('pointerup', endDraw);
   annotCanvas.addEventListener('pointercancel', endDraw);
 
-  function renderMergedCanvas() {
-    const merged = document.createElement('canvas');
-    merged.width = streamCanvas.width;
-    merged.height = streamCanvas.height;
-    const mctx = merged.getContext('2d');
-    mctx.drawImage(streamCanvas, 0, 0);
-    for (const cmd of commands) renderCommand(mctx, cmd);
-    return merged;
+  function renderMergedCanvas(cropRect = null) {
+    const full = document.createElement('canvas');
+    full.width = streamCanvas.width;
+    full.height = streamCanvas.height;
+    const fctx = full.getContext('2d');
+    fctx.drawImage(streamCanvas, 0, 0);
+    for (const cmd of commands) renderCommand(fctx, cmd);
+    if (!cropRect) return full;
+
+    const cropped = document.createElement('canvas');
+    cropped.width = cropRect.w;
+    cropped.height = cropRect.h;
+    const cctx = cropped.getContext('2d');
+    cctx.drawImage(full, cropRect.x, cropRect.y, cropRect.w, cropRect.h, 0, 0, cropRect.w, cropRect.h);
+    return cropped;
   }
 
   function canvasToPngBlob(canvas) {
@@ -270,18 +339,21 @@ window.initAgentPodAnnotator = function initAgentPodAnnotator(opts) {
   let copying = false;
   const btnAnnotCopy = document.getElementById('btnAnnotCopy');
 
-  async function copyAnnotatedToClipboard() {
+  async function copyAnnotatedToClipboard(cropRect = null) {
     if (copying || !streamCanvas.width || !streamCanvas.height) return;
     copying = true;
     const origLabel = btnAnnotCopy ? btnAnnotCopy.textContent : '';
     if (btnAnnotCopy) {
       btnAnnotCopy.disabled = true;
-      btnAnnotCopy.textContent = '⏳ 複製中...';
+      btnAnnotCopy.textContent = cropRect ? '⏳ 裁切中...' : '⏳ 複製中...';
     }
     try {
-      const merged = renderMergedCanvas();
+      const merged = renderMergedCanvas(cropRect);
       const blobPromise = canvasToPngBlob(merged);
       let copied = false;
+      const doneMsg = cropRect
+        ? `✂️ 已 1:1 裁切複製 (${cropRect.w}×${cropRect.h} px)，可直接 Ctrl+V 貼上`
+        : '📋 已複製標註截圖，可直接 Ctrl+V 貼上';
 
       // Fast path: Chromium native Clipboard API (zero PowerShell spawn, ~30-80ms)
       if (navigator.clipboard && window.ClipboardItem) {
@@ -289,7 +361,7 @@ window.initAgentPodAnnotator = function initAgentPodAnnotator(opts) {
           const item = new ClipboardItem({ 'image/png': blobPromise });
           await navigator.clipboard.write([item]);
           copied = true;
-          showToast('📋 已複製標註截圖，可直接 Ctrl+V 貼上');
+          showToast(doneMsg);
 
           // Fire-and-forget background archive reusing the exact same PNG blob (no double encode)
           blobPromise
@@ -305,7 +377,7 @@ window.initAgentPodAnnotator = function initAgentPodAnnotator(opts) {
       if (!copied) {
         const b64 = await blobPromise.then(blobToDataUrl);
         const res = await saveImage(true, b64);
-        if (res?.ok) showToast(`📋 已複製標註截圖：${res.name}`);
+        if (res?.ok) showToast(cropRect ? `✂️ 已裁切複製 (${cropRect.w}×${cropRect.h} px)` : `📋 已複製標註截圖：${res.name}`);
         else showToast(`複製失敗：${res?.error || 'unknown'}`);
       }
     } catch (e) {
@@ -358,7 +430,7 @@ window.initAgentPodAnnotator = function initAgentPodAnnotator(opts) {
     });
   });
 
-  if (btnAnnotCopy) btnAnnotCopy.addEventListener('click', copyAnnotatedToClipboard);
+  if (btnAnnotCopy) btnAnnotCopy.addEventListener('click', () => copyAnnotatedToClipboard(null));
 
   document.getElementById('btnAnnotSend').addEventListener('click', () => {
     askPopover.classList.remove('hidden');
