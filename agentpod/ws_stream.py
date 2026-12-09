@@ -25,7 +25,7 @@ from .auth import is_allowed_ws_origin, is_valid_localhost_host, verify_token
 from .dxgi_capture import APDX_NO_CHANGE, APDX_OK, DxgiMonitorPool
 from .manager import PodManager
 
-MAX_WS_WRITE_BUFFER = 512 * 1024  # Drop frame if slow client has >512 KB queued
+MAX_WS_WRITE_BUFFER = 2 * 1024 * 1024  # Drop frame if slow client has >2 MB queued (~5x 1080p frames)
 
 
 class _PodInputWorker:
@@ -153,14 +153,14 @@ class WebSocketStreamServer:
         # 1. Prevent DNS Rebinding via Host header
         host_hdr = request.headers.get("Host")
         if not is_valid_localhost_host(host_hdr):
+            print(f"[AgentPod WS] Rejected Host={host_hdr!r}")
             return connection.respond(HTTPStatus.FORBIDDEN, "Forbidden Host\n")
 
-        # 2. Prevent Cross-Site WebSocket Hijacking (CSWSH) via Origin header
         origin_hdr = request.headers.get("Origin")
-        if not is_allowed_ws_origin(origin_hdr):
-            return connection.respond(HTTPStatus.FORBIDDEN, "Forbidden Origin\n")
 
-        # 3. Verify bearer token (Authorization header or ?token= query param)
+        # 2. Verify high-entropy 256-bit local Bearer token (Authorization header or ?token= query param).
+        #    When token auth is enabled, proving possession of the local user-ACL secret defeats CSWSH
+        #    even when IDE WebViews (such as Antigravity Sidecar) use custom/internal Origin schemes.
         if self.auth_token:
             candidate = None
             auth_hdr = request.headers.get("Authorization", "")
@@ -171,7 +171,14 @@ class WebSocketStreamServer:
                 qs = urllib.parse.parse_qs(parsed.query)
                 candidate = qs.get("token", [None])[0]
             if not verify_token(candidate, self.auth_token):
+                print(f"[AgentPod WS] Rejected Unauthorized Origin={origin_hdr!r}")
                 return connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+            return None
+
+        # 3. Unauthenticated dev mode fallback: strictly enforce Origin allowlist
+        if not is_allowed_ws_origin(origin_hdr):
+            print(f"[AgentPod WS] Rejected Origin={origin_hdr!r} Host={host_hdr!r}")
+            return connection.respond(HTTPStatus.FORBIDDEN, "Forbidden Origin\n")
         return None
 
     async def _serve(self):

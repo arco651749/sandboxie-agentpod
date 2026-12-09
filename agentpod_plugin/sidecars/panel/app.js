@@ -156,7 +156,7 @@
           const now = lastFrameAt;
           if (now - lastFpsTs >= 1000) {
             const fps = Math.round((frameCount * 1000) / (now - lastFpsTs));
-            const tag = wsBackend === 'dxgi' ? 'DXGI' : 'GDI';
+            const tag = wsConnected ? (wsBackend === 'dxgi' ? 'DXGI' : 'GDI') : 'HTTP';
             fpsBadge.textContent = `${fps} FPS · ${tag}`;
             frameCount = 0;
             lastFpsTs = now;

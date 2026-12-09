@@ -14,7 +14,12 @@ from pathlib import Path
 
 _LOCAL_HOST_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$", re.IGNORECASE)
 _ALLOWED_ORIGIN_RE = re.compile(
-    r"^(?:null|https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?|vscode-webview://[^\s]+|sidecar://[^\s]+)$",
+    r"^(?:"
+    r"null|"
+    r"https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?|"
+    r"https://[a-z0-9.-]+\.(?:vscode-cdn\.net|vscode-webview\.net|antigravity\.local)(?::\d{1,5})?|"
+    r"(?:vscode-webview|vscode-file|sidecar|antigravity|antigravity-sidecar|antigravity-webview|file|app|chrome-extension|edge-extension|moz-extension)://[^\s]*"
+    r")$",
     re.IGNORECASE,
 )
 
