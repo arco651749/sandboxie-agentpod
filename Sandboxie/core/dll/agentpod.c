@@ -55,6 +55,8 @@ typedef HWND     (WINAPI *P_AP_GetCapture)(void);
 typedef BOOL     (WINAPI *P_AP_ReleaseCapture)(void);
 typedef HMONITOR (WINAPI *P_AP_MonitorFromPoint)(POINT pt, DWORD dwFlags);
 typedef HMONITOR (WINAPI *P_AP_MonitorFromRect)(LPCRECT lprc, DWORD dwFlags);
+typedef BOOL     (WINAPI *P_AP_EnumDisplayMonitors)(
+    HDC hdc, LPCRECT lprcClip, MONITORENUMPROC lpfnEnum, LPARAM dwData);
 typedef BOOL     (WINAPI *P_AP_GetMonitorInfoA)(HMONITOR hMonitor, LPMONITORINFO lpmi);
 typedef BOOL     (WINAPI *P_AP_GetMonitorInfoW)(HMONITOR hMonitor, LPMONITORINFO lpmi);
 typedef BOOL     (WINAPI *P_AP_SystemParametersInfoA)(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni);
@@ -91,6 +93,7 @@ static P_AP_GetCapture                  __ap_GetCapture                  = NULL;
 static P_AP_ReleaseCapture              __ap_ReleaseCapture              = NULL;
 static P_AP_MonitorFromPoint            __ap_MonitorFromPoint            = NULL;
 static P_AP_MonitorFromRect             __ap_MonitorFromRect             = NULL;
+static P_AP_EnumDisplayMonitors         __ap_EnumDisplayMonitors         = NULL;
 static P_AP_GetMonitorInfoA             __ap_GetMonitorInfoA             = NULL;
 static P_AP_GetMonitorInfoW             __ap_GetMonitorInfoW             = NULL;
 static P_AP_SystemParametersInfoA       __ap_SystemParametersInfoA       = NULL;
@@ -1030,6 +1033,62 @@ static HMONITOR WINAPI AgentPod_MonitorFromRect(LPCRECT lprc, DWORD dwFlags)
             return hMon;
     }
     return __ap_MonitorFromRect(lprc, dwFlags);
+}
+
+typedef struct _AP_ENUM_MON_CTX {
+    HMONITOR        hTarget;
+    RECT            monRect;
+    MONITORENUMPROC lpfnEnum;
+    LPARAM          dwData;
+} AP_ENUM_MON_CTX;
+
+static BOOL CALLBACK AgentPod_EnumDisplayMonitorsThunk(
+    HMONITOR hMonitor, HDC hdcMonitor, LPRECT lprcMonitor, LPARAM dwData)
+{
+    AP_ENUM_MON_CTX *ctx = (AP_ENUM_MON_CTX *)(ULONG_PTR)dwData;
+    if (!ctx || !ctx->lpfnEnum)
+        return FALSE;
+    if (hMonitor != ctx->hTarget)
+        return TRUE;
+    if (lprcMonitor) {
+        RECT clipped;
+        clipped.left   = (lprcMonitor->left   > ctx->monRect.left)   ? lprcMonitor->left   : ctx->monRect.left;
+        clipped.top    = (lprcMonitor->top    > ctx->monRect.top)    ? lprcMonitor->top    : ctx->monRect.top;
+        clipped.right  = (lprcMonitor->right  < ctx->monRect.right)  ? lprcMonitor->right  : ctx->monRect.right;
+        clipped.bottom = (lprcMonitor->bottom < ctx->monRect.bottom) ? lprcMonitor->bottom : ctx->monRect.bottom;
+        if (clipped.right > clipped.left && clipped.bottom > clipped.top)
+            return ctx->lpfnEnum(hMonitor, hdcMonitor, &clipped, ctx->dwData);
+        return TRUE;
+    }
+    return ctx->lpfnEnum(hMonitor, hdcMonitor, &ctx->monRect, ctx->dwData);
+}
+
+static BOOL WINAPI AgentPod_EnumDisplayMonitors(
+    HDC hdc, LPCRECT lprcClip, MONITORENUMPROC lpfnEnum, LPARAM dwData)
+{
+    if (AgentPod_IsConfineMonitorEnabled() && lpfnEnum) {
+        RECT mon;
+        HMONITOR hTarget = AgentPod_GetTargetHMonitor();
+        if (hTarget && AgentPod_GetMonitorRect(&mon)) {
+            if (!hdc && !lprcClip) {
+                /* Expose ONLY this Pod's virtual monitor/tile so Qt6/Chromium/Electron
+                 * never see the host's primary display (e.g. 175% DPI DISPLAY1) overlapping
+                 * the same coordinates after GetMonitorInfoW confinement. */
+                (void)lpfnEnum(hTarget, NULL, &mon, dwData);
+                return TRUE;
+            }
+            {
+                AP_ENUM_MON_CTX ctx;
+                ctx.hTarget  = hTarget;
+                ctx.monRect  = mon;
+                ctx.lpfnEnum = lpfnEnum;
+                ctx.dwData   = dwData;
+                return __ap_EnumDisplayMonitors(
+                    hdc, lprcClip, AgentPod_EnumDisplayMonitorsThunk, (LPARAM)(ULONG_PTR)&ctx);
+            }
+        }
+    }
+    return __ap_EnumDisplayMonitors(hdc, lprcClip, lpfnEnum, dwData);
 }
 
 static BOOL WINAPI AgentPod_GetMonitorInfoA(HMONITOR hMonitor, LPMONITORINFO lpmi)
@@ -2011,6 +2070,7 @@ _FX BOOLEAN Gui_InitAgentPod(HMODULE module)
     AGENTPOD_HOOK(ReleaseCapture);
     AGENTPOD_HOOK(MonitorFromPoint);
     AGENTPOD_HOOK(MonitorFromRect);
+    AGENTPOD_HOOK(EnumDisplayMonitors);
     AGENTPOD_HOOK(GetMonitorInfoA);
     AGENTPOD_HOOK(GetMonitorInfoW);
     AGENTPOD_HOOK(SystemParametersInfoA);
