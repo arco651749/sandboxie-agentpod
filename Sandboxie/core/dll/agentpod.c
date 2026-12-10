@@ -39,6 +39,7 @@ typedef HDWP     (WINAPI *P_AP_DeferWindowPos)(
 typedef BOOL     (WINAPI *P_AP_GetCursorPos)(LPPOINT lpPoint);
 typedef BOOL     (WINAPI *P_AP_GetPhysicalCursorPos)(LPPOINT lpPoint);
 typedef DWORD    (WINAPI *P_AP_GetMessagePos)(void);
+typedef BOOL     (WINAPI *P_AP_TrackMouseEvent)(LPTRACKMOUSEEVENT lpEventTrack);
 typedef BOOL     (WINAPI *P_AP_GetClipCursor)(LPRECT lpRect);
 typedef SHORT    (WINAPI *P_AP_GetKeyState)(int nVirtKey);
 typedef SHORT    (WINAPI *P_AP_GetAsyncKeyState)(int vKey);
@@ -74,6 +75,7 @@ static P_AP_DeferWindowPos              __ap_DeferWindowPos              = NULL;
 static P_AP_GetCursorPos                __ap_GetCursorPos                = NULL;
 static P_AP_GetPhysicalCursorPos        __ap_GetPhysicalCursorPos        = NULL;
 static P_AP_GetMessagePos               __ap_GetMessagePos               = NULL;
+static P_AP_TrackMouseEvent             __ap_TrackMouseEvent             = NULL;
 static P_AP_GetClipCursor               __ap_GetClipCursor               = NULL;
 static P_AP_GetKeyState                 __ap_GetKeyState                 = NULL;
 static P_AP_GetAsyncKeyState            __ap_GetAsyncKeyState            = NULL;
@@ -1138,6 +1140,27 @@ static DWORD WINAPI AgentPod_GetMessagePos(void)
     return __ap_GetMessagePos();
 }
 
+static BOOL WINAPI AgentPod_TrackMouseEvent(LPTRACKMOUSEEVENT lpEventTrack)
+{
+    if (AgentPod_IsVirtualInputEnabled()) {
+        if (!lpEventTrack || lpEventTrack->cbSize < sizeof(TRACKMOUSEEVENT)) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        /* In virtual-input mode the host physical cursor is never inside the
+         * virtual monitor; letting win32k TrackMouseEvent(TME_LEAVE) run posts
+         * a spurious WM_MOUSELEAVE right after WM_MOUSEMOVE / WM_LBUTTONDOWN,
+         * clearing QMenu::activeAction() before WM_LBUTTONUP arrives. */
+        if (lpEventTrack->dwFlags & TME_QUERY) {
+            lpEventTrack->dwFlags = 0;
+            lpEventTrack->hwndTrack = NULL;
+            lpEventTrack->dwHoverTime = 0;
+        }
+        return TRUE;
+    }
+    return __ap_TrackMouseEvent(lpEventTrack);
+}
+
 _FX BOOL AgentPod_ClipCursor(const RECT *lpRect)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
@@ -1972,6 +1995,7 @@ _FX BOOLEAN Gui_InitAgentPod(HMODULE module)
     AGENTPOD_HOOK_SYNC_SYS(GetCursorPos);
     AGENTPOD_HOOK(GetPhysicalCursorPos);
     AGENTPOD_HOOK(GetMessagePos);
+    AGENTPOD_HOOK(TrackMouseEvent);
     AGENTPOD_HOOK_SYNC_SYS(GetClipCursor);
     AGENTPOD_HOOK(GetKeyState);
     AGENTPOD_HOOK(GetAsyncKeyState);
