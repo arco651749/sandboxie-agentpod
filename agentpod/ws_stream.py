@@ -280,17 +280,35 @@ class WebSocketStreamServer:
             try:
                 res = None
                 if action == "mouse_move":
-                    pod.move(float(msg["u"]), float(msg["v"]), source=src)
+                    pod.move(
+                        float(msg["u"]),
+                        float(msg["v"]),
+                        modifiers=msg.get("modifiers"),
+                        source=src,
+                    )
                 elif action == "mouse_down":
-                    pod.mouse_down(float(msg["u"]), float(msg["v"]), button=msg.get("button", "left"), source=src)
+                    pod.mouse_down(
+                        float(msg["u"]),
+                        float(msg["v"]),
+                        button=msg.get("button", "left"),
+                        modifiers=msg.get("modifiers"),
+                        source=src,
+                    )
                 elif action == "mouse_up":
-                    pod.mouse_up(float(msg["u"]), float(msg["v"]), button=msg.get("button", "left"), source=src)
+                    pod.mouse_up(
+                        float(msg["u"]),
+                        float(msg["v"]),
+                        button=msg.get("button", "left"),
+                        modifiers=msg.get("modifiers"),
+                        source=src,
+                    )
                 elif action == "click":
                     pod.click(
                         float(msg["u"]),
                         float(msg["v"]),
                         button=msg.get("button", "left"),
                         double=bool(msg.get("double", False)),
+                        modifiers=msg.get("modifiers"),
                         source=src,
                     )
                 elif action == "wheel":
@@ -298,6 +316,14 @@ class WebSocketStreamServer:
                         float(msg.get("u", 0.5)),
                         float(msg.get("v", 0.5)),
                         delta=int(msg.get("delta", -120)),
+                        modifiers=msg.get("modifiers"),
+                        source=src,
+                    )
+                elif action == "modifiers":
+                    pod.set_modifiers(
+                        shift=msg.get("shift"),
+                        ctrl=msg.get("ctrl"),
+                        alt=msg.get("alt"),
                         source=src,
                     )
                 elif action == "hotkey":

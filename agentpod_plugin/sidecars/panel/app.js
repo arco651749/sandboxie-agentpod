@@ -501,6 +501,44 @@
     else canvasStage.focus();
   }
 
+  const heldModifiers = { shift: false, ctrl: false, alt: false };
+
+  function readModifiers(ev) {
+    return { shift: !!ev.shiftKey, ctrl: !!ev.ctrlKey, alt: !!ev.altKey };
+  }
+
+  function syncModifiersState(mods, forceSend = false) {
+    const changed =
+      mods.shift !== heldModifiers.shift ||
+      mods.ctrl !== heldModifiers.ctrl ||
+      mods.alt !== heldModifiers.alt;
+    if (!changed && !forceSend) return;
+    heldModifiers.shift = mods.shift;
+    heldModifiers.ctrl = mods.ctrl;
+    heldModifiers.alt = mods.alt;
+    if (!selectedPodId || !isTakeoverActive()) return;
+    const payload = {
+      action: 'modifiers',
+      pod_id: selectedPodId,
+      shift: heldModifiers.shift,
+      ctrl: heldModifiers.ctrl,
+      alt: heldModifiers.alt,
+      source: 'human',
+    };
+    if (!wsSend(payload)) {
+      daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/modifiers`, {
+        shift: heldModifiers.shift,
+        ctrl: heldModifiers.ctrl,
+        alt: heldModifiers.alt,
+        source: 'human',
+      });
+    }
+  }
+
+  function releaseAllModifiers() {
+    syncModifiersState({ shift: false, ctrl: false, alt: false });
+  }
+
   function releaseAllHeldButtons() {
     if (!activeButtons.size || !selectedPodId) {
       activeButtons.clear();
@@ -526,6 +564,15 @@
   });
 
   streamCanvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+  // Prevent Chromium native middle-click autoscroll icon from hijacking middle-drag (CAD pan/orbit)
+  streamCanvas.addEventListener('mousedown', (ev) => {
+    if (ev.button === 1 && !annotator.isAnnotating() && selectedPodId && isTakeoverActive()) {
+      ev.preventDefault();
+    }
+  });
+  streamCanvas.addEventListener('auxclick', (ev) => {
+    if (ev.button === 1 && !annotator.isAnnotating()) ev.preventDefault();
+  });
 
   streamCanvas.addEventListener('pointerdown', (ev) => {
     if (annotator.isAnnotating() || !selectedPodId) return;
@@ -538,10 +585,14 @@
     try { streamCanvas.setPointerCapture(ev.pointerId); } catch {}
     const { u, v } = eventToUV(ev);
     const btn = buttonName(ev.button);
+    const modifiers = readModifiers(ev);
+    heldModifiers.shift = modifiers.shift;
+    heldModifiers.ctrl = modifiers.ctrl;
+    heldModifiers.alt = modifiers.alt;
     activeButtons.add(btn);
-    if (!wsSend({ action: 'mouse_down', pod_id: selectedPodId, u, v, button: btn, source: 'human' })) {
+    if (!wsSend({ action: 'mouse_down', pod_id: selectedPodId, u, v, button: btn, modifiers, source: 'human' })) {
       daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/mouse-down`, {
-        u, v, button: btn, source: 'human',
+        u, v, button: btn, modifiers, source: 'human',
       });
     }
   });
@@ -553,10 +604,14 @@
     if (now - lastMoveSentAt < minInterval) return;
     lastMoveSentAt = now;
     const { u, v } = eventToUV(ev);
-    if (!wsSend({ action: 'mouse_move', pod_id: selectedPodId, u, v, source: 'human' }, true)) {
+    const modifiers = readModifiers(ev);
+    heldModifiers.shift = modifiers.shift;
+    heldModifiers.ctrl = modifiers.ctrl;
+    heldModifiers.alt = modifiers.alt;
+    if (!wsSend({ action: 'mouse_move', pod_id: selectedPodId, u, v, modifiers, source: 'human' }, true)) {
       if (activeButtons.size) {
         daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/move`, {
-          u, v, source: 'human',
+          u, v, modifiers, source: 'human',
         });
       }
     }
@@ -574,27 +629,48 @@
       try { streamCanvas.releasePointerCapture(ev.pointerId); } catch {}
     }
     const { u, v } = eventToUV(ev);
-    if (!wsSend({ action: 'mouse_up', pod_id: selectedPodId, u, v, button: btn, source: 'human' })) {
+    const modifiers = readModifiers(ev);
+    heldModifiers.shift = modifiers.shift;
+    heldModifiers.ctrl = modifiers.ctrl;
+    heldModifiers.alt = modifiers.alt;
+    if (!wsSend({ action: 'mouse_up', pod_id: selectedPodId, u, v, button: btn, modifiers, source: 'human' })) {
       daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/mouse-up`, {
-        u, v, button: btn, source: 'human',
+        u, v, button: btn, modifiers, source: 'human',
       }).then(pullFallbackFrame);
     }
   }
   streamCanvas.addEventListener('pointerup', releasePointer);
   streamCanvas.addEventListener('pointercancel', releaseAllHeldButtons);
   streamCanvas.addEventListener('lostpointercapture', releaseAllHeldButtons);
-  window.addEventListener('blur', releaseAllHeldButtons);
+  window.addEventListener('blur', () => {
+    releaseAllHeldButtons();
+    releaseAllModifiers();
+  });
+
+  // Sync standalone Shift / Ctrl / Alt press & release (essential for Shift+MiddleDrag pan, Ctrl+Wheel zoom, etc.)
+  function handleModifierKeyEvent(ev) {
+    if (!['Shift', 'Control', 'Alt'].includes(ev.key)) return;
+    if (annotator.isAnnotating() || !selectedPodId || !isTakeoverActive()) return;
+    if (document.activeElement === quickTextInput) return;
+    syncModifiersState(readModifiers(ev));
+  }
+  window.addEventListener('keydown', handleModifierKeyEvent);
+  window.addEventListener('keyup', handleModifierKeyEvent);
 
   streamCanvas.addEventListener('wheel', (ev) => {
     if (annotator.isAnnotating() || !selectedPodId || !isTakeoverActive()) return;
     if (ev.deltaY === 0) return; // Ignore pure horizontal wheel events
     ev.preventDefault();
     const { u, v } = eventToUV(ev);
+    const modifiers = readModifiers(ev);
+    heldModifiers.shift = modifiers.shift;
+    heldModifiers.ctrl = modifiers.ctrl;
+    heldModifiers.alt = modifiers.alt;
     const mag = Math.min(360, Math.max(60, Math.round(Math.abs(ev.deltaY) * 1.2)));
     const delta = ev.deltaY < 0 ? mag : -mag;
-    if (!wsSend({ action: 'wheel', pod_id: selectedPodId, u, v, delta, source: 'human' })) {
+    if (!wsSend({ action: 'wheel', pod_id: selectedPodId, u, v, delta, modifiers, source: 'human' })) {
       daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/wheel`, {
-        u, v, delta, source: 'human',
+        u, v, delta, modifiers, source: 'human',
       }).then(pullFallbackFrame);
     }
   }, { passive: false });
@@ -766,7 +842,10 @@
     const p = currentPod();
     if (!p) return;
     const nextLock = !p.human_locked;
-    if (!nextLock) releaseAllHeldButtons();
+    if (!nextLock) {
+      releaseAllHeldButtons();
+      releaseAllModifiers();
+    }
     if (!wsSend({ action: 'human_lock', pod_id: p.pod_id, locked: nextLock })) {
       const res = await daemonApi('POST', `/pods/${encodeURIComponent(p.pod_id)}/human-lock`, { locked: nextLock });
       if (res?.ok) {
@@ -880,7 +959,10 @@
 
   document.addEventListener('visibilitychange', () => {
     syncWsSubscription();
-    if (!document.hidden) {
+    if (document.hidden) {
+      releaseAllHeldButtons();
+      releaseAllModifiers();
+    } else {
       refreshPods();
       if (!wsConnected) connectWebSocket();
     }

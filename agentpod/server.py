@@ -443,6 +443,7 @@ def make_handler(
                             double=bool(body.get("double", False)),
                             hwnd=body.get("hwnd"),
                             coord_space=body.get("coord_space", "pod"),
+                            modifiers=body.get("modifiers"),
                             source=body.get("source", "agent"),
                         )
                     elif action == "mouse-down":
@@ -452,6 +453,7 @@ def make_handler(
                             button=body.get("button", "left"),
                             hwnd=body.get("hwnd"),
                             coord_space=body.get("coord_space", "pod"),
+                            modifiers=body.get("modifiers"),
                             source=body.get("source", "agent"),
                         )
                     elif action == "mouse-up":
@@ -461,6 +463,7 @@ def make_handler(
                             button=body.get("button", "left"),
                             hwnd=body.get("hwnd"),
                             coord_space=body.get("coord_space", "pod"),
+                            modifiers=body.get("modifiers"),
                             source=body.get("source", "agent"),
                         )
                     elif action == "move":
@@ -469,6 +472,7 @@ def make_handler(
                             v=float(body["v"]),
                             hwnd=body.get("hwnd"),
                             coord_space=body.get("coord_space", "pod"),
+                            modifiers=body.get("modifiers"),
                             source=body.get("source", "agent"),
                         )
                     elif action == "drag":
@@ -491,6 +495,15 @@ def make_handler(
                             delta=int(body.get("delta", -120)),
                             hwnd=body.get("hwnd"),
                             coord_space=body.get("coord_space", "pod"),
+                            modifiers=body.get("modifiers"),
+                            source=body.get("source", "agent"),
+                        )
+                    elif action == "modifiers":
+                        res = pod.set_modifiers(
+                            shift=body.get("shift"),
+                            ctrl=body.get("ctrl"),
+                            alt=body.get("alt"),
+                            hwnd=body.get("hwnd"),
                             source=body.get("source", "agent"),
                         )
                     elif action == "type":

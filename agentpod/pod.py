@@ -27,9 +27,11 @@ from .shm import (
     GW_HWNDNEXT,
     GWL_EXSTYLE,
     GWL_STYLE,
+    MK_CONTROL,
     MK_LBUTTON,
     MK_MBUTTON,
     MK_RBUTTON,
+    MK_SHIFT,
     POINT,
     RECT,
     SWP_NOACTIVATE,
@@ -352,6 +354,14 @@ class AgentPod:
             self.human_locked = bool(locked)
             if not locked:
                 self.last_human_input_ts = 0.0
+                if not self._closed:
+                    try:
+                        target = int(self.shm.focus_hwnd) or int(self.shm.fg_hwnd)
+                        if not (target and user32.IsWindow(target)):
+                            target = 0
+                        self._sync_modifiers({"shift": False, "ctrl": False, "alt": False}, target=target)
+                    except Exception:
+                        pass
             return {"ok": True, "pod_id": self.pod_id, "human_locked": self.human_locked}
 
     @property
@@ -938,6 +948,89 @@ class AgentPod:
         self.shm.last_msg_y = sy
         self.shm.seq += 1
 
+    def _mouse_wparam(self) -> int:
+        ks = self.shm.key_state
+        wp = 0
+        if ks[VK_LBUTTON] & 0x80:
+            wp |= MK_LBUTTON
+        if ks[VK_RBUTTON] & 0x80:
+            wp |= MK_RBUTTON
+        if ks[VK_MBUTTON] & 0x80:
+            wp |= MK_MBUTTON
+        if ks[VK_SHIFT] & 0x80:
+            wp |= MK_SHIFT
+        if ks[VK_CONTROL] & 0x80:
+            wp |= MK_CONTROL
+        return wp
+
+    def _sync_modifiers(self, modifiers: dict | None, target: int = 0) -> None:
+        """Sync held Shift/Ctrl/Alt into virtual SHM key_state and emit WM_KEYDOWN/UP on transitions."""
+        if not modifiers or not isinstance(modifiers, dict):
+            return
+        ks = self.shm.key_state
+        valid_target = bool(target and user32.IsWindow(target))
+
+        if "shift" in modifiers and modifiers["shift"] is not None:
+            want = bool(modifiers["shift"])
+            cur = bool(ks[VK_SHIFT] & 0x80)
+            if want != cur:
+                self.shm_plane.set_vk(VK_SHIFT, want)
+                self.shm_plane.set_vk(VK_LSHIFT, want)
+                if valid_target:
+                    msg = WM_KEYDOWN if want else WM_KEYUP
+                    user32.PostMessageW(target, msg, VK_SHIFT, make_key_lparam(VK_SHIFT, not want))
+
+        if "ctrl" in modifiers and modifiers["ctrl"] is not None:
+            want = bool(modifiers["ctrl"])
+            cur = bool(ks[VK_CONTROL] & 0x80)
+            if want != cur:
+                self.shm_plane.set_vk(VK_CONTROL, want)
+                self.shm_plane.set_vk(VK_LCONTROL, want)
+                if valid_target:
+                    msg = WM_KEYDOWN if want else WM_KEYUP
+                    user32.PostMessageW(target, msg, VK_CONTROL, make_key_lparam(VK_CONTROL, not want))
+
+        if "alt" in modifiers and modifiers["alt"] is not None:
+            want = bool(modifiers["alt"])
+            cur = bool(ks[VK_MENU] & 0x80)
+            if want != cur:
+                # Update SHM so GetKeyState(VK_MENU) / Qt::AltModifier sees Alt without
+                # sending standalone WM_SYSKEYDOWN(VK_MENU) that activates Win32 menu bars.
+                self.shm_plane.set_vk(VK_MENU, want)
+                self.shm_plane.set_vk(VK_LMENU, want)
+
+    def set_modifiers(
+        self,
+        shift: bool | None = None,
+        ctrl: bool | None = None,
+        alt: bool | None = None,
+        hwnd: int | str | None = None,
+        source: str = "agent",
+    ) -> dict:
+        with self._lock:
+            self._check_actor(source)
+            attach_input_desktop()
+            target = 0
+            try:
+                target = self._target_for_keys(hwnd)
+            except Exception:
+                target = 0
+            mods: dict[str, bool] = {}
+            if shift is not None:
+                mods["shift"] = bool(shift)
+            if ctrl is not None:
+                mods["ctrl"] = bool(ctrl)
+            if alt is not None:
+                mods["alt"] = bool(alt)
+            self._sync_modifiers(mods, target=target)
+            ks = self.shm.key_state
+            return {
+                "ok": True,
+                "shift": bool(ks[VK_SHIFT] & 0x80),
+                "ctrl": bool(ks[VK_CONTROL] & 0x80),
+                "alt": bool(ks[VK_MENU] & 0x80),
+            }
+
     def click(
         self,
         u: float,
@@ -946,6 +1039,7 @@ class AgentPod:
         double: bool = False,
         hwnd: int | str | None = None,
         coord_space: str = "pod",
+        modifiers: dict | None = None,
         source: str = "agent",
     ) -> dict:
         with self._lock:
@@ -958,36 +1052,37 @@ class AgentPod:
             is_popup = _is_non_activating_popup(root)
             if not is_popup:
                 self.focus_window(root, target)
+            self._sync_modifiers(modifiers, target=target)
 
             screen_lp = make_lparam(sx, sy)
             client_lp = make_lparam(cx, cy)
 
             if button == "right":
-                vk, msg_down, msg_up, mk = VK_RBUTTON, WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON
+                vk, msg_down, msg_up = VK_RBUTTON, WM_RBUTTONDOWN, WM_RBUTTONUP
             elif button == "middle":
-                vk, msg_down, msg_up, mk = VK_MBUTTON, WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON
+                vk, msg_down, msg_up = VK_MBUTTON, WM_MBUTTONDOWN, WM_MBUTTONUP
             else:
-                vk, msg_down, msg_up, mk = VK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON
+                vk, msg_down, msg_up = VK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP
 
             user32.PostMessageW(target, WM_NCHITTEST, 0, screen_lp)
             user32.PostMessageW(target, WM_SETCURSOR, target, make_lparam(1, WM_MOUSEMOVE))
-            user32.PostMessageW(target, WM_MOUSEMOVE, 0, client_lp)
+            user32.PostMessageW(target, WM_MOUSEMOVE, self._mouse_wparam(), client_lp)
             if not is_popup:
                 user32.PostMessageW(target, WM_MOUSEACTIVATE, root, make_lparam(1, msg_down))
 
             self.shm_plane.set_vk(vk, True)
-            user32.PostMessageW(target, msg_down, mk, client_lp)
+            user32.PostMessageW(target, msg_down, self._mouse_wparam(), client_lp)
             time.sleep(0.025)
             self.shm_plane.set_vk(vk, False)
-            user32.PostMessageW(target, msg_up, 0, client_lp)
+            user32.PostMessageW(target, msg_up, self._mouse_wparam(), client_lp)
 
             if double and button == "left":
                 time.sleep(0.04)
                 self.shm_plane.set_vk(vk, True)
-                user32.PostMessageW(target, WM_LBUTTONDBLCLK, mk, client_lp)
+                user32.PostMessageW(target, WM_LBUTTONDBLCLK, self._mouse_wparam(), client_lp)
                 time.sleep(0.025)
                 self.shm_plane.set_vk(vk, False)
-                user32.PostMessageW(target, WM_LBUTTONUP, 0, client_lp)
+                user32.PostMessageW(target, WM_LBUTTONUP, self._mouse_wparam(), client_lp)
 
             return {"ok": True, "root": hex(root), "target": hex(target), "screen": [sx, sy], "client": [cx, cy]}
 
@@ -998,6 +1093,7 @@ class AgentPod:
         button: str = "left",
         hwnd: int | str | None = None,
         coord_space: str = "pod",
+        modifiers: dict | None = None,
         source: str = "agent",
     ) -> dict:
         with self._lock:
@@ -1011,22 +1107,23 @@ class AgentPod:
             if not is_popup:
                 self.focus_window(root, target)
             self._drag_target_hwnd = target
+            self._sync_modifiers(modifiers, target=target)
 
             if button == "right":
-                vk, msg_down, mk = VK_RBUTTON, WM_RBUTTONDOWN, MK_RBUTTON
+                vk, msg_down = VK_RBUTTON, WM_RBUTTONDOWN
             elif button == "middle":
-                vk, msg_down, mk = VK_MBUTTON, WM_MBUTTONDOWN, MK_MBUTTON
+                vk, msg_down = VK_MBUTTON, WM_MBUTTONDOWN
             else:
-                vk, msg_down, mk = VK_LBUTTON, WM_LBUTTONDOWN, MK_LBUTTON
+                vk, msg_down = VK_LBUTTON, WM_LBUTTONDOWN
 
             client_lp = make_lparam(cx, cy)
             user32.PostMessageW(target, WM_NCHITTEST, 0, make_lparam(sx, sy))
             user32.PostMessageW(target, WM_SETCURSOR, target, make_lparam(1, WM_MOUSEMOVE))
-            user32.PostMessageW(target, WM_MOUSEMOVE, 0, client_lp)
+            user32.PostMessageW(target, WM_MOUSEMOVE, self._mouse_wparam(), client_lp)
             if not is_popup:
                 user32.PostMessageW(target, WM_MOUSEACTIVATE, root, make_lparam(1, msg_down))
             self.shm_plane.set_vk(vk, True)
-            user32.PostMessageW(target, msg_down, mk, client_lp)
+            user32.PostMessageW(target, msg_down, self._mouse_wparam(), client_lp)
             return {"ok": True, "root": hex(root), "target": hex(target), "screen": [sx, sy]}
 
     def mouse_up(
@@ -1036,6 +1133,7 @@ class AgentPod:
         button: str = "left",
         hwnd: int | str | None = None,
         coord_space: str = "pod",
+        modifiers: dict | None = None,
         source: str = "agent",
     ) -> dict:
         with self._lock:
@@ -1053,6 +1151,7 @@ class AgentPod:
             else:
                 _root, target, cx, cy = self._hit_test_pod_window(sx, sy, explicit)
             self._drag_target_hwnd = 0
+            self._sync_modifiers(modifiers, target=target)
 
             if button == "right":
                 vk, msg_up = VK_RBUTTON, WM_RBUTTONUP
@@ -1062,10 +1161,18 @@ class AgentPod:
                 vk, msg_up = VK_LBUTTON, WM_LBUTTONUP
 
             self.shm_plane.set_vk(vk, False)
-            user32.PostMessageW(target, msg_up, 0, make_lparam(cx, cy))
+            user32.PostMessageW(target, msg_up, self._mouse_wparam(), make_lparam(cx, cy))
             return {"ok": True, "target": hex(target), "screen": [sx, sy]}
 
-    def move(self, u: float, v: float, hwnd: int | str | None = None, coord_space: str = "pod", source: str = "agent") -> dict:
+    def move(
+        self,
+        u: float,
+        v: float,
+        hwnd: int | str | None = None,
+        coord_space: str = "pod",
+        modifiers: dict | None = None,
+        source: str = "agent",
+    ) -> dict:
         with self._lock:
             self._check_actor(source)
             attach_input_desktop()
@@ -1080,14 +1187,8 @@ class AgentPod:
                 cx, cy = pt.x, pt.y
             else:
                 root, target, cx, cy = self._hit_test_pod_window(sx, sy, explicit)
-            wparam = 0
-            if self.shm.key_state[VK_LBUTTON] & 0x80:
-                wparam |= MK_LBUTTON
-            if self.shm.key_state[VK_RBUTTON] & 0x80:
-                wparam |= MK_RBUTTON
-            if self.shm.key_state[VK_MBUTTON] & 0x80:
-                wparam |= MK_MBUTTON
-            user32.PostMessageW(target, WM_MOUSEMOVE, wparam, make_lparam(cx, cy))
+            self._sync_modifiers(modifiers, target=target)
+            user32.PostMessageW(target, WM_MOUSEMOVE, self._mouse_wparam(), make_lparam(cx, cy))
             return {"ok": True, "root": hex(root), "target": hex(target), "screen": [sx, sy]}
 
     def drag(
@@ -1151,6 +1252,7 @@ class AgentPod:
         delta: int = -120,
         hwnd: int | str | None = None,
         coord_space: str = "pod",
+        modifiers: dict | None = None,
         source: str = "agent",
     ) -> dict:
         with self._lock:
@@ -1160,12 +1262,9 @@ class AgentPod:
             sx, sy = self._to_screen_coords(u, v, explicit, coord_space)
             self._update_cursor_shm(sx, sy)
             root, target, _cx, _cy = self._hit_test_pod_window(sx, sy, explicit)
+            self._sync_modifiers(modifiers, target=target)
             # WM_MOUSEWHEEL uses screen coords in lParam, wheel delta in HIWORD(wParam), and modifier flags in LOWORD
-            mod_flags = 0
-            if self.shm.key_state[VK_CONTROL] & 0x80:
-                mod_flags |= 0x0008  # MK_CONTROL
-            if self.shm.key_state[VK_SHIFT] & 0x80:
-                mod_flags |= 0x0004  # MK_SHIFT
+            mod_flags = self._mouse_wparam()
             wp = ((delta & 0xFFFF) << 16) | mod_flags
             lp = make_lparam(sx, sy)
             user32.PostMessageW(target, WM_MOUSEWHEEL, wp, lp)
