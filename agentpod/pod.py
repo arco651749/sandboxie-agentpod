@@ -963,6 +963,22 @@ class AgentPod:
             wp |= MK_CONTROL
         return wp
 
+    def _effective_modifiers(self, modifiers: dict | None, source: str) -> dict | None:
+        """
+        For explicit human takeover (`source == "human"`), also sample physical host
+        Shift/Ctrl/Alt via GetAsyncKeyState so modifier+drag (e.g. Shift+MiddleDrag in CAD)
+        works reliably even when the Sidecar WebView is unfocused, CJK IME intercepts Shift,
+        or an older WebView instance hasn't reloaded yet. Never touches host state for AI agents.
+        """
+        if source != "human":
+            return modifiers
+        base = modifiers if isinstance(modifiers, dict) else {}
+        return {
+            "shift": bool(base.get("shift")) or bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000),
+            "ctrl": bool(base.get("ctrl")) or bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000),
+            "alt": bool(base.get("alt")) or bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000),
+        }
+
     def _sync_modifiers(self, modifiers: dict | None, target: int = 0) -> None:
         """Sync held Shift/Ctrl/Alt into virtual SHM key_state and emit WM_KEYDOWN/UP on transitions."""
         if not modifiers or not isinstance(modifiers, dict):
@@ -1052,7 +1068,7 @@ class AgentPod:
             is_popup = _is_non_activating_popup(root)
             if not is_popup:
                 self.focus_window(root, target)
-            self._sync_modifiers(modifiers, target=target)
+            self._sync_modifiers(self._effective_modifiers(modifiers, source), target=target)
 
             screen_lp = make_lparam(sx, sy)
             client_lp = make_lparam(cx, cy)
@@ -1107,7 +1123,7 @@ class AgentPod:
             if not is_popup:
                 self.focus_window(root, target)
             self._drag_target_hwnd = target
-            self._sync_modifiers(modifiers, target=target)
+            self._sync_modifiers(self._effective_modifiers(modifiers, source), target=target)
 
             if button == "right":
                 vk, msg_down = VK_RBUTTON, WM_RBUTTONDOWN
@@ -1151,7 +1167,7 @@ class AgentPod:
             else:
                 _root, target, cx, cy = self._hit_test_pod_window(sx, sy, explicit)
             self._drag_target_hwnd = 0
-            self._sync_modifiers(modifiers, target=target)
+            self._sync_modifiers(self._effective_modifiers(modifiers, source), target=target)
 
             if button == "right":
                 vk, msg_up = VK_RBUTTON, WM_RBUTTONUP
@@ -1187,7 +1203,7 @@ class AgentPod:
                 cx, cy = pt.x, pt.y
             else:
                 root, target, cx, cy = self._hit_test_pod_window(sx, sy, explicit)
-            self._sync_modifiers(modifiers, target=target)
+            self._sync_modifiers(self._effective_modifiers(modifiers, source), target=target)
             user32.PostMessageW(target, WM_MOUSEMOVE, self._mouse_wparam(), make_lparam(cx, cy))
             return {"ok": True, "root": hex(root), "target": hex(target), "screen": [sx, sy]}
 
@@ -1262,7 +1278,7 @@ class AgentPod:
             sx, sy = self._to_screen_coords(u, v, explicit, coord_space)
             self._update_cursor_shm(sx, sy)
             root, target, _cx, _cy = self._hit_test_pod_window(sx, sy, explicit)
-            self._sync_modifiers(modifiers, target=target)
+            self._sync_modifiers(self._effective_modifiers(modifiers, source), target=target)
             # WM_MOUSEWHEEL uses screen coords in lParam, wheel delta in HIWORD(wParam), and modifier flags in LOWORD
             mod_flags = self._mouse_wparam()
             wp = ((delta & 0xFFFF) << 16) | mod_flags
