@@ -157,9 +157,111 @@ CDS_UPDATEREGISTRY = 0x00000001
 CDS_GLOBAL = 0x00000008
 CDS_NORESET = 0x10000000
 DM_POSITION = 0x00000020
+DM_PELSWIDTH = 0x00080000
+DM_PELSHEIGHT = 0x00100000
 
 
 _usbmmidd_lock = threading.Lock()
+
+
+def set_virtual_monitor_resolution(device_name: str, width: int = 3840, height: int = 2160) -> bool:
+    """
+    Set a virtual monitor's resolution using Windows' native CCD SetDisplayConfig API
+    (reliable on Windows 11 IddCx virtual displays where legacy ChangeDisplaySettingsExW fails).
+    """
+    try:
+        from .shm import attach_input_desktop
+        attach_input_desktop()
+    except Exception:
+        pass
+
+    QDC_ONLY_ACTIVE_PATHS = 0x00000002
+    SDC_APPLY = 0x00000080
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x00000020
+    SDC_ALLOW_CHANGES = 0x00000400
+    SDC_SAVE_TO_DATABASE = 0x00000200
+    DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE = 1
+
+    class _LUID(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+    class _SRC_INFO(ctypes.Structure):
+        _fields_ = [("adapterId", _LUID), ("id", wintypes.UINT), ("modeInfoIdx", wintypes.UINT), ("statusFlags", wintypes.UINT)]
+
+    class _RATIONAL(ctypes.Structure):
+        _fields_ = [("Numerator", wintypes.UINT), ("Denominator", wintypes.UINT)]
+
+    class _TGT_INFO(ctypes.Structure):
+        _fields_ = [
+            ("adapterId", _LUID), ("id", wintypes.UINT), ("modeInfoIdx", wintypes.UINT),
+            ("outputTechnology", wintypes.UINT), ("rotation", wintypes.UINT),
+            ("scaling", wintypes.UINT), ("refreshRate", _RATIONAL),
+            ("scanLineOrdering", wintypes.UINT), ("targetAvailable", wintypes.BOOL),
+            ("statusFlags", wintypes.UINT),
+        ]
+
+    class _PATH_INFO(ctypes.Structure):
+        _fields_ = [("sourceInfo", _SRC_INFO), ("targetInfo", _TGT_INFO), ("flags", wintypes.UINT)]
+
+    class _SRC_MODE(ctypes.Structure):
+        _fields_ = [("width", wintypes.UINT), ("height", wintypes.UINT), ("pixelFormat", wintypes.UINT), ("position", POINTL)]
+
+    class _MODE_INFO(ctypes.Structure):
+        _fields_ = [("infoType", wintypes.UINT), ("id", wintypes.UINT), ("adapterId", _LUID), ("raw", ctypes.c_ubyte * 48)]
+
+    class _DEV_HDR(ctypes.Structure):
+        _fields_ = [("type", wintypes.UINT), ("size", wintypes.UINT), ("adapterId", _LUID), ("id", wintypes.UINT)]
+
+    class _SRC_DEV_NAME(ctypes.Structure):
+        _fields_ = [("header", _DEV_HDR), ("viewGdiDeviceName", wintypes.WCHAR * 32)]
+
+    def _get_gdi_name(mode_obj) -> str:
+        sdn = _SRC_DEV_NAME()
+        sdn.header.type = 1
+        sdn.header.size = ctypes.sizeof(sdn)
+        sdn.header.adapterId = mode_obj.adapterId
+        sdn.header.id = mode_obj.id
+        if _user32.DisplayConfigGetDeviceInfo(ctypes.byref(sdn)) == 0:
+            return sdn.viewGdiDeviceName.upper()
+        return ""
+
+    n_paths = wintypes.UINT(0)
+    n_modes = wintypes.UINT(0)
+    if _user32.GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, ctypes.byref(n_paths), ctypes.byref(n_modes)) != 0:
+        return False
+    paths = (_PATH_INFO * n_paths.value)()
+    modes = (_MODE_INFO * n_modes.value)()
+    if _user32.QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, ctypes.byref(n_paths), paths, ctypes.byref(n_modes), modes, None) != 0:
+        return False
+
+    target_upper = device_name.upper()
+    changed = False
+    for i in range(n_modes.value):
+        m = modes[i]
+        if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE and _get_gdi_name(m) == target_upper:
+            src = ctypes.cast(ctypes.byref(m.raw), ctypes.POINTER(_SRC_MODE)).contents
+            if int(src.width) == width and int(src.height) == height:
+                return True
+            src.width = width
+            src.height = height
+            changed = True
+
+    if not changed:
+        return False
+
+    for p in paths:
+        mi = p.sourceInfo.modeInfoIdx
+        if mi < n_modes.value and _get_gdi_name(modes[mi]) == target_upper:
+            p.targetInfo.modeInfoIdx = 0xFFFFFFFF
+
+    rc = _user32.SetDisplayConfig(
+        n_paths.value, paths, n_modes.value, modes,
+        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
+    )
+    if rc == 0:
+        time.sleep(0.8)
+        return True
+    return False
 
 
 def arrange_virtual_monitors_diagonal(overlap_px: int = 80) -> list[dict]:
@@ -466,7 +568,10 @@ class DisplayPool:
             try:
                 cur_virtuals = [d for d in list_active_displays() if d["is_virtual"] and not d["primary"]]
                 if len(cur_virtuals) < 4:
-                    ensure_virtual_monitors(len(cur_virtuals) + 1)
+                    mounted = ensure_virtual_monitors(len(cur_virtuals) + 1)
+                    for vd in mounted:
+                        if vd["w"] < 3840 or vd["h"] < 2160:
+                            set_virtual_monitor_resolution(vd["name"], 3840, 2160)
                     arrange_virtual_monitors_diagonal()
                     time.sleep(0.8)
                     self.refresh()
