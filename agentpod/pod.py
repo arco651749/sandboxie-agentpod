@@ -73,7 +73,11 @@ from .shm import (
     WM_SETFOCUS,
     WM_SYSKEYDOWN,
     WM_SYSKEYUP,
+    WS_CAPTION,
+    WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT,
+    WS_POPUP,
     PodSharedMemory,
     attach_input_desktop,
     gdi32,
@@ -132,6 +136,33 @@ def _query_pid_box(pid: int) -> str:
         _pid_box_cache.clear()
     _pid_box_cache[pid] = (box, now)
     return box
+
+
+def _is_non_activating_popup(hwnd: int) -> bool:
+    """
+    Return True for transient popup menus / dropdowns (Qt QMenu/QComboBox popups,
+    Win32 #32768 menus, ComboLBox dropdowns, WS_EX_NOACTIVATE overlays) that must NOT
+    receive WM_ACTIVATE or deactivate their owner window on click — otherwise Qt/Win32
+    immediately dismisses the popup before WM_LBUTTONDOWN is processed.
+    """
+    if not hwnd or not user32.IsWindow(hwnd):
+        return False
+    ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & 0xFFFFFFFF
+    if ex & WS_EX_NOACTIVATE:
+        return True
+    cbuf = ctypes.create_unicode_buffer(128)
+    user32.GetClassNameW(hwnd, cbuf, 128)
+    cls = cbuf.value
+    if cls.startswith("Sandbox:"):
+        parts = cls.split(":", 2)
+        if len(parts) == 3:
+            cls = parts[2]
+    if cls in ("#32768", "ComboLBox", "DropDown") or "Popup" in cls:
+        return True
+    style = user32.GetWindowLongW(hwnd, GWL_STYLE) & 0xFFFFFFFF
+    if (style & WS_POPUP) and ((style & WS_CAPTION) != WS_CAPTION) and (ex & WS_EX_TOOLWINDOW):
+        return True
+    return False
 
 _SAFE_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_HOST_PROFILE_RE = re.compile(r"^[A-Za-z0-9 ._()-]{1,128}$")
@@ -833,13 +864,23 @@ class AgentPod:
             sy = max(by, min(by + bh - 1, sy))
         return sx, sy
 
-    def _hit_test_pod_window(self, sx: int, sy: int, explicit_hwnd: int | None = None) -> tuple[int, int, int, int]:
+    def _hit_test_pod_window(
+        self,
+        sx: int,
+        sy: int,
+        explicit_hwnd: int | None = None,
+        fresh_windows: bool = False,
+    ) -> tuple[int, int, int, int]:
         """Return (root_hwnd, target_child_hwnd, client_x, client_y) for screen coords (sx, sy)."""
         if explicit_hwnd and user32.IsWindow(explicit_hwnd):
             root = explicit_hwnd
         else:
-            # Fast path for 60Hz mouse move/hover: reuse cached Pod window list for 150ms
-            wins = self._win_cache if (self._win_cache and (time.time() - self._win_cache_ts) < 0.15) else self.list_windows()
+            # Fast path for 60Hz mouse move/hover: reuse cached Pod window list for 150ms;
+            # clicks/mouse_down pass fresh_windows=True so newly-opened popups are never missed.
+            if not fresh_windows and self._win_cache and (time.time() - self._win_cache_ts) < 0.15:
+                wins = self._win_cache
+            else:
+                wins = self.list_windows()
             root = 0
             for w in wins:
                 l, t, r, b = w["rect"]
@@ -913,8 +954,10 @@ class AgentPod:
             explicit = int(hwnd, 0) if isinstance(hwnd, str) else hwnd
             sx, sy = self._to_screen_coords(u, v, explicit, coord_space)
             self._update_cursor_shm(sx, sy)
-            root, target, cx, cy = self._hit_test_pod_window(sx, sy, explicit)
-            self.focus_window(root, target)
+            root, target, cx, cy = self._hit_test_pod_window(sx, sy, explicit, fresh_windows=True)
+            is_popup = _is_non_activating_popup(root)
+            if not is_popup:
+                self.focus_window(root, target)
 
             screen_lp = make_lparam(sx, sy)
             client_lp = make_lparam(cx, cy)
@@ -929,7 +972,8 @@ class AgentPod:
             user32.PostMessageW(target, WM_NCHITTEST, 0, screen_lp)
             user32.PostMessageW(target, WM_SETCURSOR, target, make_lparam(1, WM_MOUSEMOVE))
             user32.PostMessageW(target, WM_MOUSEMOVE, 0, client_lp)
-            user32.PostMessageW(target, WM_MOUSEACTIVATE, root, make_lparam(1, msg_down))
+            if not is_popup:
+                user32.PostMessageW(target, WM_MOUSEACTIVATE, root, make_lparam(1, msg_down))
 
             self.shm_plane.set_vk(vk, True)
             user32.PostMessageW(target, msg_down, mk, client_lp)
@@ -962,8 +1006,10 @@ class AgentPod:
             explicit = int(hwnd, 0) if isinstance(hwnd, str) else hwnd
             sx, sy = self._to_screen_coords(u, v, explicit, coord_space)
             self._update_cursor_shm(sx, sy)
-            root, target, cx, cy = self._hit_test_pod_window(sx, sy, explicit)
-            self.focus_window(root, target)
+            root, target, cx, cy = self._hit_test_pod_window(sx, sy, explicit, fresh_windows=True)
+            is_popup = _is_non_activating_popup(root)
+            if not is_popup:
+                self.focus_window(root, target)
             self._drag_target_hwnd = target
 
             if button == "right":
@@ -977,7 +1023,8 @@ class AgentPod:
             user32.PostMessageW(target, WM_NCHITTEST, 0, make_lparam(sx, sy))
             user32.PostMessageW(target, WM_SETCURSOR, target, make_lparam(1, WM_MOUSEMOVE))
             user32.PostMessageW(target, WM_MOUSEMOVE, 0, client_lp)
-            user32.PostMessageW(target, WM_MOUSEACTIVATE, root, make_lparam(1, msg_down))
+            if not is_popup:
+                user32.PostMessageW(target, WM_MOUSEACTIVATE, root, make_lparam(1, msg_down))
             self.shm_plane.set_vk(vk, True)
             user32.PostMessageW(target, msg_down, mk, client_lp)
             return {"ok": True, "root": hex(root), "target": hex(target), "screen": [sx, sy]}
@@ -1071,8 +1118,9 @@ class AgentPod:
                 vk, msg_down, msg_up, mk = VK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON
 
             self._update_cursor_shm(sx1, sy1)
-            root, target, cx1, cy1 = self._hit_test_pod_window(sx1, sy1, explicit)
-            self.focus_window(root, target)
+            root, target, cx1, cy1 = self._hit_test_pod_window(sx1, sy1, explicit, fresh_windows=True)
+            if not _is_non_activating_popup(root):
+                self.focus_window(root, target)
 
             user32.PostMessageW(target, WM_MOUSEMOVE, 0, make_lparam(cx1, cy1))
             self.shm_plane.set_vk(vk, True)
