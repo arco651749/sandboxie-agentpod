@@ -74,7 +74,7 @@ AgentPod Sidecar 採用**顯式雙模式**設計：
 | **Google Chrome** | Chromium | 使用 `pod_launch_chrome(pod_id, url=...)`。網址列導覽：`pod_hotkey(pod_id, "ctrl+l")` → `pod_paste(pod_id, url)` → `pod_hotkey(pod_id, "enter")`。表單優先用 `pod_uia_snapshot` + `pod_uia_fill` / `pod_uia_act`。首次匯入主機 Profile 時，Google 帳號因 App-Bound Encryption 需於沙盒內 Verify 一次，之後會自動保留（`preserved_existing`）。 |
 | **Mozilla Firefox** | Gecko | 使用 `pod_launch_firefox(pod_id, url=...)`。匯入主機 Profile 時自動解析 `profiles.ini` 並跳過數 GB `storage` 快取，書籤、套件與登入態可直接免 Verify 保留。**已知限制**：`AgentPod -> Firefox` 貼上 (`pod_paste`) 100% 正常；`Firefox -> AgentPod` 的 `Ctrl+C` 走 COM `ole32!OleSetClipboard`，抓取網頁內容請改用 UIA 或下載存檔。 |
 | **VS Code** | Electron | 使用 `pod_launch(pod_id, exe="C:\\Users\\<User>\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe", args=["--no-sandbox", "--disable-gpu-sandbox", "--new-window", "<work_dir>"])`（請傳完整路徑，且**必須**帶 `--no-sandbox --disable-gpu-sandbox`）。命令面板用 `"ctrl+shift+p"`，支援完整 `Ctrl+A` / `Ctrl+C` 讀回 `pod_clipboard_get`。 |
-| **Blender 5.2** | OpenGL / Ghost | `exe="C:\\Program Files\\Blender Foundation\\Blender 5.2\\blender.exe"`。完整支援 GPU 硬體加速渲染。3D 視口旋轉用 `pod_drag(..., button="middle")`，縮放用 `pod_wheel`。 |
+| **Blender 5.2** | OpenGL / Ghost | `exe="C:\\Program Files\\Blender Foundation\\Blender 5.2\\blender.exe"`。完整支援 GPU 硬體加速渲染。3D 視口旋轉用 `pod_drag(..., button="middle")`，縮放用 `pod_wheel`。搭配 `blender` MCP 的 `look` 工具時，需在 `mcp_config.json` 將 `blender.env.TEMP`/`TMP` 指向已放行穿透的目錄（如 `D:\AgentPod_Work\AgentPod_1`），避免截圖寫入沙盒 `%TEMP%` 導致主機讀取失敗。 |
 | **FreeCAD 1.1** | Qt6 / Coin3D | `exe="C:\\Program Files\\FreeCAD 1.1\\bin\\freecad.exe"`。主視窗與彈窗自動限位在 Pod Tile 內；輸出檔（`.FCStd` / `.step` / `.stl`）請直接寫入 `work_dir`。 |
 | **KiCad 10.0** | wxWidgets | `exe="C:\\Program Files\\KiCad\\10.0\\bin\\kicad.exe"`。UIA 控制項樹清晰，輸出 Gerber/PDF/BOM 建議直接指向 `work_dir`。 |
 | **LabVIEW 2022 (64-bit)** | NI Win32 | `exe="C:\\Program Files\\National Instruments\\LabVIEW 2022\\LabVIEW.exe"`, `wait_window_sec=12`。`ctrl+n` 會開啟 `Front Panel` 與 `Block Diagram` 雙視窗且皆限位在同一個 Pod Tile 內；切換雙視窗可用 `pod_focus` 或 `"ctrl+e"`。 |
@@ -87,3 +87,4 @@ AgentPod Sidecar 採用**顯式雙模式**設計：
 - **系統驗證限制**：Windows Hello / Passkey 與 UAC 彈窗屬於沙盒外權限邊界，無法在沙盒內直接觸發，登入網站時請改用密碼／手機驗證或沿用已登入的沙盒 Profile。
 - **全 64-bit 環境**：AgentPod 專為 64-bit Windows 應用程式設計。
 - **沙盒檔案穿透**：若寫入 `work_dir` (`D:\AgentPod_Work\<Box>`) 的檔案未立即出現在主機，請提醒使用者以系統管理員執行一次 `deploy_sbiedll.ps1 -PodCount 8`。
+- **主機端 MCP 與沙盒暫存檔穿透（如 `blender` MCP `look`）**：主機端 MCP Server 若以 `tempfile.gettempdir()`（`%TEMP%`）產生暫存路徑交給沙盒內程式寫入，Sandboxie 會把檔案攔截在沙盒內導致主機報 `No such file or directory`。解法是在 `mcp_config.json` 為該 MCP 設定 `"env": { "TEMP": "<OpenFilePath目錄>", "TMP": "<OpenFilePath目錄>" }`（單 Pod 可設 `D:\AgentPod_Work\AgentPod_1`；多 Pod 並行可於 `Sandboxie.ini` 統一放行一個共用暫存目錄如 `OpenFilePath=D:\AgentPod_Work\_mcp_temp\*`）。
