@@ -84,9 +84,17 @@ class PodManager:
             pod = self._pods.get(pod_id)
         if pod is not None:
             try:
+                from .shm import HWND_TOP, SWP_NOACTIVATE, user32
+                SW_SHOWNOACTIVATE = 4
                 with pod._lock:
                     if not pod._closed:
-                        pod.shm_plane.set_monitor_rect(slot.rect())
+                        sx, sy, sw, sh = slot.rect()
+                        pod.shm_plane.set_monitor_rect((sx, sy, sw, sh))
+                        for w in pod.list_windows():
+                            hwnd = w["hwnd_int"]
+                            if user32.IsIconic(hwnd) or w["rect"][0] <= -30000:
+                                user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                                user32.SetWindowPos(hwnd, HWND_TOP, sx, sy, sw, sh, SWP_NOACTIVATE)
             except Exception:
                 pass
 

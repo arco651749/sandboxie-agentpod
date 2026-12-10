@@ -372,6 +372,11 @@ class DisplayPool:
     def refresh(self) -> list[TileSlot]:
         with self._lock:
             virtuals = [d for d in list_active_displays() if d["is_virtual"] and not d["primary"]]
+            # Sort deterministically by virtual desktop position so existing leftmost monitors
+            # keep stable M1/M2/... slot IDs even when WDDM renumbers DISPLAY6 -> DISPLAY7.
+            virtuals.sort(key=lambda d: (d["x"], d["y"], d["name"]))
+            old_by_slot_id = {s.slot_id: s for s in self.slots}
+            reused_ids: set[int] = set()
             new_slots: list[TileSlot] = []
             new_by_key: dict[tuple[str, int, int], TileSlot] = {}
             moved_notifications: list[tuple[str, TileSlot]] = []
@@ -393,8 +398,18 @@ class DisplayPool:
                         ny = wy + r * th
                         key = (mon_key, r, c)
                         existing = self._slot_by_key.get(key)
+                        if existing is None or id(existing) in reused_ids:
+                            cand = old_by_slot_id.get(slot_id)
+                            existing = cand if (cand is not None and id(cand) not in reused_ids) else None
                         if existing is not None:
-                            changed = (existing.x != nx or existing.y != ny or existing.w != tw or existing.h != th)
+                            reused_ids.add(id(existing))
+                            changed = (
+                                existing.monitor_name != mon["name"]
+                                or existing.x != nx
+                                or existing.y != ny
+                                or existing.w != tw
+                                or existing.h != th
+                            )
                             existing.slot_id = slot_id
                             existing.monitor_name = mon["name"]
                             existing.x = nx
@@ -453,6 +468,7 @@ class DisplayPool:
                 if len(cur_virtuals) < 4:
                     ensure_virtual_monitors(len(cur_virtuals) + 1)
                     arrange_virtual_monitors_diagonal()
+                    time.sleep(0.8)
                     self.refresh()
                     for s in self.slots:
                         if s.assigned_pod is None:
