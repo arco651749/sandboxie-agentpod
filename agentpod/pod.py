@@ -99,6 +99,156 @@ _sbie_dll = None
 _sbie_dll_tried = False
 _pid_box_cache: dict[int, tuple[str, float]] = {}
 
+# Win32 Non-Client hit-test, SysCommand & Native Menu constants/APIs
+_HTCLIENT = 1
+_HTCAPTION = 2
+_HTSYSMENU = 3
+_HTMENU = 5
+_HTMINBUTTON = 8
+_HTMAXBUTTON = 9
+_HTCLOSE = 20
+
+_WM_COMMAND = 0x0111
+_WM_SYSCOMMAND = 0x0112
+_WM_INITMENUPOPUP = 0x0117
+_WM_RBUTTONDBLCLK = 0x0206
+_WM_MBUTTONDBLCLK = 0x0209
+_GCL_STYLE = -26
+_CS_DBLCLKS = 0x0008
+
+_SC_MINIMIZE = 0xF020
+_SC_MAXIMIZE = 0xF030
+_SC_CLOSE = 0xF060
+_SC_RESTORE = 0xF120
+
+_MF_BYPOSITION = 0x0400
+_MF_GRAYED = 0x0001
+_MF_DISABLED = 0x0002
+_MF_CHECKED = 0x0008
+_MF_POPUP = 0x0010
+_MF_SEPARATOR = 0x0800
+_SMTO_ABORTIFHUNG = 0x0002
+
+_nc_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_nc_user32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+    wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+]
+_nc_user32.SendMessageTimeoutW.restype = wintypes.LPARAM
+_nc_user32.IsZoomed.argtypes = [wintypes.HWND]
+_nc_user32.IsZoomed.restype = wintypes.BOOL
+_nc_user32.GetMenu.argtypes = [wintypes.HWND]
+_nc_user32.GetMenu.restype = wintypes.HMENU
+_nc_user32.GetSubMenu.argtypes = [wintypes.HMENU, ctypes.c_int]
+_nc_user32.GetSubMenu.restype = wintypes.HMENU
+_nc_user32.GetMenuItemCount.argtypes = [wintypes.HMENU]
+_nc_user32.GetMenuItemCount.restype = ctypes.c_int
+_nc_user32.GetMenuItemID.argtypes = [wintypes.HMENU, ctypes.c_int]
+_nc_user32.GetMenuItemID.restype = wintypes.UINT
+_nc_user32.GetMenuState.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.UINT]
+_nc_user32.GetMenuState.restype = wintypes.UINT
+_nc_user32.GetMenuStringW.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.LPWSTR, ctypes.c_int, wintypes.UINT]
+_nc_user32.GetMenuStringW.restype = ctypes.c_int
+_nc_user32.MenuItemFromPoint.argtypes = [wintypes.HWND, wintypes.HMENU, POINT]
+_nc_user32.MenuItemFromPoint.restype = ctypes.c_int
+_nc_user32.GetMenuItemRect.argtypes = [wintypes.HWND, wintypes.HMENU, wintypes.UINT, ctypes.POINTER(RECT)]
+_nc_user32.GetMenuItemRect.restype = wintypes.BOOL
+_nc_user32.GetDoubleClickTime.argtypes = []
+_nc_user32.GetDoubleClickTime.restype = wintypes.UINT
+_nc_user32.GetClassLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+_nc_user32.GetClassLongPtrW.restype = ctypes.c_size_t
+
+
+def _nc_hittest(root: int, sx: int, sy: int) -> int:
+    if not root:
+        return _HTCLIENT
+    res = ctypes.c_size_t(0)
+    ok = _nc_user32.SendMessageTimeoutW(
+        root, WM_NCHITTEST, 0, make_lparam(sx, sy), _SMTO_ABORTIFHUNG, 150, ctypes.byref(res)
+    )
+    if not ok:
+        return _HTCLIENT
+    return ctypes.c_ssize_t(res.value).value
+
+
+def _dispatch_nc_syscommand(root: int, ht: int, sx: int, sy: int) -> str | None:
+    lp = make_lparam(sx, sy)
+    if ht == _HTCLOSE:
+        user32.PostMessageW(root, _WM_SYSCOMMAND, _SC_CLOSE, lp)
+        return "SC_CLOSE"
+    if ht == _HTMINBUTTON:
+        user32.PostMessageW(root, _WM_SYSCOMMAND, _SC_MINIMIZE, lp)
+        return "SC_MINIMIZE"
+    if ht == _HTMAXBUTTON:
+        cmd = _SC_RESTORE if _nc_user32.IsZoomed(root) else _SC_MAXIMIZE
+        user32.PostMessageW(root, _WM_SYSCOMMAND, cmd, lp)
+        return "SC_RESTORE" if cmd == _SC_RESTORE else "SC_MAXIMIZE"
+    return None
+
+
+def _clean_menu_text(raw: str) -> tuple[str, str]:
+    """Split 'Save &As...\tCtrl+Shift+S' -> ('Save As...', 'Ctrl+Shift+S')."""
+    if "\t" in raw:
+        label_part, shortcut = raw.split("\t", 1)
+    else:
+        label_part, shortcut = raw, ""
+    # Replace && -> sentinel, strip single &, restore &
+    clean = label_part.replace("&&", "\x00").replace("&", "").replace("\x00", "&")
+    return clean.strip(), shortcut.strip()
+
+
+def _read_menu_items(root: int, hmenu: int, menu_pos: int = 0, depth: int = 0) -> list[dict]:
+    if not hmenu or depth > 3:
+        return []
+    # Ask the app (e.g. wxWidgets / KiCad / MFC) to update enabled/checked states
+    res = ctypes.c_size_t(0)
+    _nc_user32.SendMessageTimeoutW(
+        root, _WM_INITMENUPOPUP, hmenu, menu_pos & 0xFFFF, _SMTO_ABORTIFHUNG, 200, ctypes.byref(res)
+    )
+    count = _nc_user32.GetMenuItemCount(hmenu)
+    if count <= 0:
+        return []
+    items: list[dict] = []
+    for i in range(min(count, 80)):
+        state = _nc_user32.GetMenuState(hmenu, i, _MF_BYPOSITION)
+        if state == 0xFFFFFFFF:
+            continue
+        if state & _MF_SEPARATOR:
+            items.append({"type": "separator"})
+            continue
+        buf = ctypes.create_unicode_buffer(256)
+        _nc_user32.GetMenuStringW(hmenu, i, buf, 256, _MF_BYPOSITION)
+        label, shortcut = _clean_menu_text(buf.value)
+        enabled = not bool(state & (_MF_GRAYED | _MF_DISABLED))
+        checked = bool(state & _MF_CHECKED)
+        sub = _nc_user32.GetSubMenu(hmenu, i)
+        if sub:
+            if not label:
+                continue
+            sub_items = _read_menu_items(root, sub, menu_pos=i, depth=depth + 1)
+            items.append({
+                "type": "submenu",
+                "label": label,
+                "enabled": enabled,
+                "items": sub_items,
+            })
+        else:
+            cmd_id = _nc_user32.GetMenuItemID(hmenu, i)
+            if not label and cmd_id in (0, 0xFFFFFFFF):
+                items.append({"type": "separator"})
+                continue
+            if cmd_id in (0, 0xFFFFFFFF):
+                continue
+            items.append({
+                "type": "item",
+                "id": int(cmd_id),
+                "label": label,
+                "shortcut": shortcut,
+                "enabled": enabled,
+                "checked": checked,
+            })
+    return items
+
 
 def _query_pid_box(pid: int) -> str:
     """Query Sandboxie driver via SbieDll for the box name owning `pid` (empty if unsandboxed)."""
@@ -326,6 +476,8 @@ class AgentPod:
         self._last_uia_ts: float = 0.0
         self._hidden_hwnds: set[int] = set()
         self._drag_target_hwnd: int = 0
+        self._nc_pressed: tuple[int, int] | None = None
+        self._last_down_info: tuple[int, str, int, int, float] | None = None
         self._activated_root: int = 0
         self._win_cache: list[dict] = []
         self._win_cache_ts: float = 0.0
@@ -1073,6 +1225,29 @@ class AgentPod:
             screen_lp = make_lparam(sx, sy)
             client_lp = make_lparam(cx, cy)
 
+            if button == "left" and not is_popup:
+                ht = _nc_hittest(root, sx, sy)
+                if ht in (_HTCLOSE, _HTMINBUTTON, _HTMAXBUTTON):
+                    sc = _dispatch_nc_syscommand(root, ht, sx, sy)
+                    return {
+                        "ok": True,
+                        "root": hex(root),
+                        "target": hex(target),
+                        "screen": [sx, sy],
+                        "nc_hit": sc,
+                    }
+                if ht == _HTMENU:
+                    menu_data = self._extract_native_menu(root, sx, sy)
+                    if menu_data is not None:
+                        return {
+                            "ok": True,
+                            "root": hex(root),
+                            "target": hex(target),
+                            "screen": [sx, sy],
+                            "nc_hit": "HTMENU",
+                            "native_menu": menu_data,
+                        }
+
             if button == "right":
                 vk, msg_down, msg_up = VK_RBUTTON, WM_RBUTTONDOWN, WM_RBUTTONUP
             elif button == "middle":
@@ -1123,14 +1298,61 @@ class AgentPod:
             if not is_popup:
                 self.focus_window(root, target)
             self._drag_target_hwnd = target
+            self._nc_pressed = None
             self._sync_modifiers(self._effective_modifiers(modifiers, source), target=target)
 
+            if button == "left" and not is_popup:
+                ht = _nc_hittest(root, sx, sy)
+                if ht in (_HTCLOSE, _HTMINBUTTON, _HTMAXBUTTON):
+                    self._nc_pressed = (root, ht)
+                    self._drag_target_hwnd = 0
+                    return {
+                        "ok": True,
+                        "root": hex(root),
+                        "target": hex(target),
+                        "screen": [sx, sy],
+                        "nc_hit": ht,
+                    }
+                if ht == _HTMENU:
+                    menu_data = self._extract_native_menu(root, sx, sy)
+                    if menu_data is not None:
+                        self._nc_pressed = (root, _HTMENU)
+                        self._drag_target_hwnd = 0
+                        return {
+                            "ok": True,
+                            "root": hex(root),
+                            "target": hex(target),
+                            "screen": [sx, sy],
+                            "nc_hit": "HTMENU",
+                            "native_menu": menu_data,
+                        }
+
             if button == "right":
-                vk, msg_down = VK_RBUTTON, WM_RBUTTONDOWN
+                vk, msg_down, msg_dbl = VK_RBUTTON, WM_RBUTTONDOWN, _WM_RBUTTONDBLCLK
             elif button == "middle":
-                vk, msg_down = VK_MBUTTON, WM_MBUTTONDOWN
+                vk, msg_down, msg_dbl = VK_MBUTTON, WM_MBUTTONDOWN, _WM_MBUTTONDBLCLK
             else:
-                vk, msg_down = VK_LBUTTON, WM_LBUTTONDOWN
+                vk, msg_down, msg_dbl = VK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK
+
+            # Synthesize Win32 native double-click (WM_*BUTTONDBLCLK) for Sidecar mouse_down streams
+            now_ts = time.monotonic()
+            is_dblclk = False
+            if self._last_down_info is not None:
+                prev_target, prev_btn, prev_sx, prev_sy, prev_ts = self._last_down_info
+                dbl_ms = max(350, min(800, int(_nc_user32.GetDoubleClickTime() or 500)))
+                if (
+                    prev_target == target
+                    and prev_btn == button
+                    and (now_ts - prev_ts) * 1000.0 <= dbl_ms
+                    and abs(sx - prev_sx) <= 6
+                    and abs(sy - prev_sy) <= 6
+                    and bool(_nc_user32.GetClassLongPtrW(target, _GCL_STYLE) & _CS_DBLCLKS)
+                ):
+                    msg_down = msg_dbl
+                    is_dblclk = True
+                    self._last_down_info = None
+            if not is_dblclk:
+                self._last_down_info = (target, button, sx, sy, now_ts)
 
             client_lp = make_lparam(cx, cy)
             user32.PostMessageW(target, WM_NCHITTEST, 0, make_lparam(sx, sy))
@@ -1159,6 +1381,22 @@ class AgentPod:
             sx, sy = self._to_screen_coords(u, v, explicit, coord_space)
             self._update_cursor_shm(sx, sy)
 
+            if button == "left" and self._nc_pressed is not None:
+                nc_root, nc_ht = self._nc_pressed
+                self._nc_pressed = None
+                self._drag_target_hwnd = 0
+                self.shm_plane.set_vk(VK_LBUTTON, False)
+                sc = None
+                if nc_ht in (_HTCLOSE, _HTMINBUTTON, _HTMAXBUTTON) and user32.IsWindow(nc_root):
+                    if _nc_hittest(nc_root, sx, sy) == nc_ht:
+                        sc = _dispatch_nc_syscommand(nc_root, nc_ht, sx, sy)
+                return {
+                    "ok": True,
+                    "target": hex(nc_root),
+                    "screen": [sx, sy],
+                    "nc_hit": sc or nc_ht,
+                }
+
             if self._drag_target_hwnd and user32.IsWindow(self._drag_target_hwnd):
                 target = self._drag_target_hwnd
                 pt = POINT(sx, sy)
@@ -1179,6 +1417,58 @@ class AgentPod:
             self.shm_plane.set_vk(vk, False)
             user32.PostMessageW(target, msg_up, self._mouse_wparam(), make_lparam(cx, cy))
             return {"ok": True, "target": hex(target), "screen": [sx, sy]}
+
+    def _extract_native_menu(self, root: int, sx: int, sy: int) -> dict | None:
+        hm = _nc_user32.GetMenu(root)
+        if not hm:
+            return None
+        idx = _nc_user32.MenuItemFromPoint(root, hm, POINT(sx, sy))
+        if idx < 0:
+            return None
+        buf = ctypes.create_unicode_buffer(128)
+        _nc_user32.GetMenuStringW(hm, idx, buf, 128, _MF_BYPOSITION)
+        title, _ = _clean_menu_text(buf.value)
+
+        sub = _nc_user32.GetSubMenu(hm, idx)
+        if not sub:
+            cmd_id = _nc_user32.GetMenuItemID(hm, idx)
+            if cmd_id not in (0, 0xFFFFFFFF):
+                user32.PostMessageW(root, _WM_COMMAND, cmd_id & 0xFFFF, 0)
+                return {"hwnd": hex(root), "title": title, "direct_command": int(cmd_id), "items": []}
+            return None
+
+        items = _read_menu_items(root, sub, menu_pos=idx, depth=0)
+        if not items:
+            return None
+
+        rc = RECT()
+        if _nc_user32.GetMenuItemRect(root, hm, idx, ctypes.byref(rc)):
+            ax, ay = rc.left, rc.bottom
+        else:
+            ax, ay = sx, sy
+        bx, by, bw, bh = self.slot.rect()
+        anchor_u = max(0.0, min(1.0, (ax - bx) / max(1, bw)))
+        anchor_v = max(0.0, min(1.0, (ay - by) / max(1, bh)))
+        return {
+            "hwnd": hex(root),
+            "menu_index": idx,
+            "title": title,
+            "anchor_u": round(anchor_u, 5),
+            "anchor_v": round(anchor_v, 5),
+            "items": items,
+        }
+
+    def invoke_menu_command(self, hwnd: int | str, command_id: int, source: str = "human") -> dict:
+        with self._lock:
+            self._check_actor(source)
+            attach_input_desktop()
+            root = int(hwnd, 0) if isinstance(hwnd, str) else int(hwnd)
+            if not root or not user32.IsWindow(root):
+                return {"ok": False, "error": f"Invalid window handle: {hwnd}"}
+            self.focus_window(root, root)
+            cid = int(command_id) & 0xFFFF
+            user32.PostMessageW(root, _WM_COMMAND, cid, 0)
+            return {"ok": True, "hwnd": hex(root), "command_id": cid}
 
     def move(
         self,

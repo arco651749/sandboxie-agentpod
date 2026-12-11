@@ -435,6 +435,12 @@ def make_handler(
                         res = pod.focus_window(body["hwnd"])
                     elif action == "close-window":
                         res = pod.close_window(body["hwnd"])
+                    elif action == "menu-command":
+                        res = pod.invoke_menu_command(
+                            hwnd=body["hwnd"],
+                            command_id=int(body["command_id"]),
+                            source=body.get("source", "agent"),
+                        )
                     elif action == "click":
                         res = pod.click(
                             u=float(body["u"]),

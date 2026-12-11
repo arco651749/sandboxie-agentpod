@@ -287,7 +287,7 @@ class WebSocketStreamServer:
                         source=src,
                     )
                 elif action == "mouse_down":
-                    pod.mouse_down(
+                    res = pod.mouse_down(
                         float(msg["u"]),
                         float(msg["v"]),
                         button=msg.get("button", "left"),
@@ -303,7 +303,7 @@ class WebSocketStreamServer:
                         source=src,
                     )
                 elif action == "click":
-                    pod.click(
+                    res = pod.click(
                         float(msg["u"]),
                         float(msg["v"]),
                         button=msg.get("button", "left"),
@@ -334,10 +334,25 @@ class WebSocketStreamServer:
                     pod.paste_text(str(msg["text"]), source=src)
                 elif action == "human_lock":
                     res = pod.set_human_lock(bool(msg.get("locked", False)))
+                elif action == "menu_command":
+                    res = pod.invoke_menu_command(
+                        hwnd=msg["hwnd"],
+                        command_id=int(msg["command_id"]),
+                        source=src,
+                    )
 
                 if action == "human_lock" and res:
                     asyncio.run_coroutine_threadsafe(
                         ws.send(json.dumps({"event": "human_lock", "data": res})),
+                        loop,
+                    )
+                elif isinstance(res, dict) and res.get("native_menu") and res["native_menu"].get("items"):
+                    asyncio.run_coroutine_threadsafe(
+                        ws.send(json.dumps({
+                            "event": "native_menu",
+                            "pod_id": pod_id,
+                            "data": res["native_menu"],
+                        }, ensure_ascii=False)),
                         loop,
                     )
             except Exception as e:

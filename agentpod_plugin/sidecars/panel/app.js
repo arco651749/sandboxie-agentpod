@@ -233,10 +233,13 @@
               }
             } else if (msg.event === 'pod_closed') {
               if (msg.pod_id === selectedPodId) {
+                closeNativeMenu();
                 clearStreamCanvas();
                 showToast(`Pod ${msg.pod_id} 已關閉`);
                 refreshPods();
               }
+            } else if (msg.event === 'native_menu' && msg.data && msg.pod_id === selectedPodId) {
+              showNativeMenu(msg.data);
             } else if (msg.event === 'error' && msg.error) {
               showToast(`操作失敗：${msg.error}`, 3500);
             }
@@ -577,6 +580,7 @@
   streamCanvas.addEventListener('pointerdown', (ev) => {
     if (annotator.isAnnotating() || !selectedPodId) return;
     ev.preventDefault();
+    closeNativeMenu();
     if (!isTakeoverActive()) {
       showToast('👁 目前為觀看模式，請先點右上角「✋ 接管」再操作畫面', 2000);
       return;
@@ -593,6 +597,8 @@
     if (!wsSend({ action: 'mouse_down', pod_id: selectedPodId, u, v, button: btn, modifiers, source: 'human' })) {
       daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/mouse-down`, {
         u, v, button: btn, modifiers, source: 'human',
+      }).then((res) => {
+        if (res?.native_menu?.items?.length) showNativeMenu(res.native_menu);
       });
     }
   });
@@ -642,7 +648,134 @@
   streamCanvas.addEventListener('pointerup', releasePointer);
   streamCanvas.addEventListener('pointercancel', releaseAllHeldButtons);
   streamCanvas.addEventListener('lostpointercapture', releaseAllHeldButtons);
+  // ---- Win32 Native Menu Overlay (for HTMENU zero-focus-stealing bridge) ----
+  let nativeMenuPopups = [];
+
+  function closeNativeMenu(fromDepth = 0) {
+    while (nativeMenuPopups.length > fromDepth) {
+      const el = nativeMenuPopups.pop();
+      try { el.remove(); } catch {}
+    }
+  }
+
+  function invokeNativeMenuCommand(hwnd, commandId) {
+    closeNativeMenu(0);
+    if (!selectedPodId) return;
+    if (!wsSend({
+      action: 'menu_command',
+      pod_id: selectedPodId,
+      hwnd,
+      command_id: commandId,
+      source: 'human',
+    })) {
+      daemonApi('POST', `/pods/${encodeURIComponent(selectedPodId)}/menu-command`, {
+        hwnd,
+        command_id: commandId,
+        source: 'human',
+      });
+    }
+    if (isTakeoverActive()) focusImeSink();
+  }
+
+  function renderNativeMenuLevel(hwnd, items, x, y, depth) {
+    closeNativeMenu(depth);
+    if (!items || !items.length) return;
+    const popup = document.createElement('div');
+    popup.className = 'native-menu-popup';
+    popup.style.left = `${Math.round(x)}px`;
+    popup.style.top = `${Math.round(y)}px`;
+    popup.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+    for (const item of items) {
+      if (item.type === 'separator') {
+        const sep = document.createElement('div');
+        sep.className = 'native-menu-sep';
+        popup.appendChild(sep);
+        continue;
+      }
+      const row = document.createElement('div');
+      row.className = 'native-menu-item' + (item.enabled === false ? ' disabled' : '');
+
+      const chk = document.createElement('span');
+      chk.className = 'native-menu-check';
+      chk.textContent = item.checked ? '✓' : '';
+      row.appendChild(chk);
+
+      const lbl = document.createElement('span');
+      lbl.className = 'native-menu-label';
+      lbl.textContent = item.label || '';
+      row.appendChild(lbl);
+
+      if (item.type === 'submenu') {
+        const arr = document.createElement('span');
+        arr.className = 'native-menu-arrow';
+        arr.textContent = '▸';
+        row.appendChild(arr);
+        if (item.enabled !== false && item.items?.length) {
+          row.addEventListener('mouseenter', () => {
+            const r = row.getBoundingClientRect();
+            renderNativeMenuLevel(hwnd, item.items, r.right - 2, r.top - 4, depth + 1);
+          });
+        }
+      } else {
+        if (item.shortcut) {
+          const sc = document.createElement('span');
+          sc.className = 'native-menu-shortcut';
+          sc.textContent = item.shortcut;
+          row.appendChild(sc);
+        }
+        row.addEventListener('mouseenter', () => closeNativeMenu(depth + 1));
+        if (item.enabled !== false && item.id != null) {
+          row.addEventListener('click', (e) => {
+            e.stopPropagation();
+            invokeNativeMenuCommand(hwnd, item.id);
+          });
+        }
+      }
+      popup.appendChild(row);
+    }
+
+    document.body.appendChild(popup);
+    // Clamp inside viewport so it never clips off-screen
+    const rect = popup.getBoundingClientRect();
+    let left = x;
+    let top = y;
+    if (left + rect.width > window.innerWidth - 8) {
+      left = depth > 0
+        ? Math.max(8, x - rect.width - (nativeMenuPopups[depth - 1]?.getBoundingClientRect().width || 180) + 4)
+        : Math.max(8, window.innerWidth - rect.width - 8);
+    }
+    if (top + rect.height > window.innerHeight - 8) {
+      top = Math.max(8, window.innerHeight - rect.height - 8);
+    }
+    popup.style.left = `${Math.round(left)}px`;
+    popup.style.top = `${Math.round(top)}px`;
+    nativeMenuPopups.push(popup);
+  }
+
+  function showNativeMenu(menuData) {
+    if (!menuData || !menuData.items || !menuData.items.length) return;
+    const rect = streamCanvas.getBoundingClientRect();
+    const x = rect.left + (menuData.anchor_u || 0) * rect.width;
+    const y = rect.top + (menuData.anchor_v || 0) * rect.height;
+    renderNativeMenuLevel(menuData.hwnd, menuData.items, x, y, 0);
+  }
+
+  window.addEventListener('pointerdown', (ev) => {
+    if (nativeMenuPopups.length && !ev.target.closest?.('.native-menu-popup')) {
+      closeNativeMenu(0);
+    }
+  });
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && nativeMenuPopups.length) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeNativeMenu(0);
+    }
+  }, true);
+
   window.addEventListener('blur', () => {
+    closeNativeMenu(0);
     releaseAllHeldButtons();
     releaseAllModifiers();
   });
