@@ -39,6 +39,10 @@ typedef HDWP     (WINAPI *P_AP_DeferWindowPos)(
 typedef BOOL     (WINAPI *P_AP_GetCursorPos)(LPPOINT lpPoint);
 typedef BOOL     (WINAPI *P_AP_GetPhysicalCursorPos)(LPPOINT lpPoint);
 typedef DWORD    (WINAPI *P_AP_GetMessagePos)(void);
+typedef BOOL     (WINAPI *P_AP_GetMessageA)(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax);
+typedef BOOL     (WINAPI *P_AP_GetMessageW)(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax);
+typedef BOOL     (WINAPI *P_AP_PeekMessageA)(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg);
+typedef BOOL     (WINAPI *P_AP_PeekMessageW)(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg);
 typedef BOOL     (WINAPI *P_AP_TrackMouseEvent)(LPTRACKMOUSEEVENT lpEventTrack);
 typedef BOOL     (WINAPI *P_AP_GetClipCursor)(LPRECT lpRect);
 typedef SHORT    (WINAPI *P_AP_GetKeyState)(int nVirtKey);
@@ -77,6 +81,10 @@ static P_AP_DeferWindowPos              __ap_DeferWindowPos              = NULL;
 static P_AP_GetCursorPos                __ap_GetCursorPos                = NULL;
 static P_AP_GetPhysicalCursorPos        __ap_GetPhysicalCursorPos        = NULL;
 static P_AP_GetMessagePos               __ap_GetMessagePos               = NULL;
+static P_AP_GetMessageA                 __ap_GetMessageA                 = NULL;
+static P_AP_GetMessageW                 __ap_GetMessageW                 = NULL;
+static P_AP_PeekMessageA                __ap_PeekMessageA                = NULL;
+static P_AP_PeekMessageW                __ap_PeekMessageW                = NULL;
 static P_AP_TrackMouseEvent             __ap_TrackMouseEvent             = NULL;
 static P_AP_GetClipCursor               __ap_GetClipCursor               = NULL;
 static P_AP_GetKeyState                 __ap_GetKeyState                 = NULL;
@@ -1199,6 +1207,46 @@ static DWORD WINAPI AgentPod_GetMessagePos(void)
     return __ap_GetMessagePos();
 }
 
+static __inline void AgentPod_PatchMsgPt(LPMSG lpMsg)
+{
+    if (lpMsg && AgentPod_IsVirtualInputEnabled()) {
+        lpMsg->pt.x = AgentPod_ReadI32(&g_AgentPod_State->last_msg_x);
+        lpMsg->pt.y = AgentPod_ReadI32(&g_AgentPod_State->last_msg_y);
+    }
+}
+
+static BOOL WINAPI AgentPod_GetMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax)
+{
+    BOOL ret = __ap_GetMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax);
+    if (ret != -1)
+        AgentPod_PatchMsgPt(lpMsg);
+    return ret;
+}
+
+static BOOL WINAPI AgentPod_GetMessageW(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax)
+{
+    BOOL ret = __ap_GetMessageW(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax);
+    if (ret != -1)
+        AgentPod_PatchMsgPt(lpMsg);
+    return ret;
+}
+
+static BOOL WINAPI AgentPod_PeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg)
+{
+    BOOL ret = __ap_PeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
+    if (ret)
+        AgentPod_PatchMsgPt(lpMsg);
+    return ret;
+}
+
+static BOOL WINAPI AgentPod_PeekMessageW(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg)
+{
+    BOOL ret = __ap_PeekMessageW(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
+    if (ret)
+        AgentPod_PatchMsgPt(lpMsg);
+    return ret;
+}
+
 static BOOL WINAPI AgentPod_TrackMouseEvent(LPTRACKMOUSEEVENT lpEventTrack)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
@@ -2054,6 +2102,10 @@ _FX BOOLEAN Gui_InitAgentPod(HMODULE module)
     AGENTPOD_HOOK_SYNC_SYS(GetCursorPos);
     AGENTPOD_HOOK(GetPhysicalCursorPos);
     AGENTPOD_HOOK(GetMessagePos);
+    AGENTPOD_HOOK(GetMessageA);
+    AGENTPOD_HOOK(GetMessageW);
+    AGENTPOD_HOOK_SYNC_SYS(PeekMessageA);
+    AGENTPOD_HOOK_SYNC_SYS(PeekMessageW);
     AGENTPOD_HOOK(TrackMouseEvent);
     AGENTPOD_HOOK_SYNC_SYS(GetClipCursor);
     AGENTPOD_HOOK(GetKeyState);

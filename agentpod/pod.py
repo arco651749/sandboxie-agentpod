@@ -309,7 +309,7 @@ def _is_non_activating_popup(hwnd: int) -> bool:
         parts = cls.split(":", 2)
         if len(parts) == 3:
             cls = parts[2]
-    if cls in ("#32768", "ComboLBox", "DropDown") or "Popup" in cls:
+    if cls in ("#32768", "ComboLBox", "DropDown") or "Popup" in cls or "Menu" in cls:
         return True
     style = user32.GetWindowLongW(hwnd, GWL_STYLE) & 0xFFFFFFFF
     if (style & WS_POPUP) and ((style & WS_CAPTION) != WS_CAPTION) and (ex & WS_EX_TOOLWINDOW):
