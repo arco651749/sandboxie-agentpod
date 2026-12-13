@@ -1,12 +1,22 @@
 # AgentPod — Zero-Interference Multi-Agent Windows GUI Workspace
 # AgentPod — 零干擾多 Agent Windows GUI 虛擬工作區平台
 
+<p align="center">
+  <img src="./.github/images/agentpod/hero.jpg" alt="AgentPod — Zero-Interference Multi-Agent Windows GUI Workspaces" width="100%" />
+</p>
+
 > **Fork Notice / 分支說明**: Built on top of [Sandboxie-Plus](https://github.com/sandboxie-plus/Sandboxie). See [README.md](./README.md) for upstream Sandboxie documentation.  
 > 本專案基於 [Sandboxie-Plus](https://github.com/sandboxie-plus/Sandboxie) 開發，原版 Sandboxie 說明請見 [README.md](./README.md)。
 
 **English**: **AgentPod** gives each AI agent an isolated Windows GUI workspace (**1 Sandboxie Box + 1 Virtual Monitor Tile + isolated virtual mouse, keyboard, and clipboard**), letting multiple agents operate real Windows desktop apps and browsers in parallel with **zero host cursor/focus theft** while humans monitor, take over, or annotate screenshots live in a Sidecar UI.
 
 **繁體中文**：**AgentPod** 為每個 AI Agent 分配獨立的 Windows GUI 隔離工作區（**1 個 Sandboxie 沙盒 + 1 個虛擬顯示器 Tile + 獨立虛擬滑鼠 / 鍵盤 / 剪貼簿**），讓多個 Agent 可以同時操作真實的 Windows 桌面軟體與瀏覽器，**完全不搶佔本機滑鼠游標與視窗焦點**，並支援人類透過 Sidecar 即時監控、接管與截圖標記協作。
+
+## Live Screenshots / 實機運行截圖
+
+| Isolated Browser + Native C++ UIA Set-of-Mark (`@1..@N`)<br>隔離瀏覽器 + 原生 C++ UIA 無障礙標記 | Isolated 3D / CAD / Office Desktop Apps (`[#]` Sandboxed Blender)<br>隔離重型桌面軟體實機（Sandboxie `[#]` 沙盒運行 Blender 5.2） |
+| :---: | :---: |
+| ![AgentPod Chrome UIA Set-of-Mark](./.github/images/agentpod/demo-chrome-uia-som.jpg) | ![AgentPod Sandboxed Blender 3D](./.github/images/agentpod/demo-blender-sandbox.jpg) |
 
 ---
 

@@ -1,7 +1,17 @@
-> **AgentPod Edition / AgentPod 分支說明**:  
-> **EN**: This fork adds **AgentPod** — a zero-interference multi-agent Windows GUI virtual workspace platform (Sandboxie ABI v2 + Virtual Monitors + DXGI + Native C++ UIA + Sidecar/MCP).  
-> See **[AGENTPOD.md](./AGENTPOD.md)** for **Release (No-Build) & Source Installation Guides**, prerequisites, and `agentpod doctor`.  
-> **繁中**：本分支新增 **AgentPod** 多 Agent 零干擾 Windows GUI 虛擬工作區平台。請參閱 **[AGENTPOD.md](./AGENTPOD.md)** 查看完整的 **GitHub Release 免編譯安裝教學**、原始碼編譯流程與環境健檢 (`agentpod doctor`)。
+<p align="center">
+  <img src="./.github/images/agentpod/hero.jpg" alt="AgentPod — Zero-Interference Multi-Agent Windows GUI Workspaces" width="100%" />
+</p>
+
+> **AgentPod Edition / AgentPod 分支說明**  
+> **EN**: This fork adds **AgentPod** — a zero-interference multi-agent Windows GUI virtual workspace platform (**1 Sandboxie Box + 1 Virtual Monitor Tile + isolated mouse/keyboard/clipboard + 60 FPS DXGI + Native C++ UIA + Sidecar/MCP**).  
+> Download **[v0.1.0-beta Release](https://github.com/arco651749/sandboxie-agentpod/releases/tag/v0.1.0-beta)** or read **[AGENTPOD.md](./AGENTPOD.md)** for the bilingual **No-Build & Source Installation Guide**.  
+> **繁中**：本分支新增 **AgentPod** 多 Agent 零干擾 Windows GUI 虛擬工作區平台，讓多個 AI 同時操作真實 Windows 桌面軟體與瀏覽器而不搶佔本機滑鼠與焦點。請直接下載 **[v0.1.0-beta 測試版](https://github.com/arco651749/sandboxie-agentpod/releases/tag/v0.1.0-beta)** 或參閱 **[AGENTPOD.md](./AGENTPOD.md)** 查看雙語免編譯安裝教學。
+
+| Isolated Browser + Native C++ UIA Set-of-Mark (`@1..@N`)<br>隔離瀏覽器 + 原生 C++ UIA 無障礙標記 | Isolated 3D / CAD / Office Desktop Apps (`[#]` Sandboxed Blender)<br>隔離重型桌面軟體實機（Sandboxie `[#]` 沙盒運行 Blender 5.2） |
+| :---: | :---: |
+| ![AgentPod Chrome UIA Set-of-Mark](./.github/images/agentpod/demo-chrome-uia-som.jpg) | ![AgentPod Sandboxed Blender 3D](./.github/images/agentpod/demo-blender-sandbox.jpg) |
+
+---
 
 # Sandboxie Plus / Classic
 
