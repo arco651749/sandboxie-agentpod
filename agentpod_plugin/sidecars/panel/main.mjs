@@ -13,11 +13,19 @@ const app = new SidecarApp();
 const DAEMON_PORT = Number(process.env.AGENTPOD_PORT || 48380);
 const DAEMON_URL = `http://127.0.0.1:${DAEMON_PORT}`;
 const CANDIDATE_REPO = resolve(HERE, '..', '..', '..');
-const AGENTPOD_REPO =
-  process.env.AGENTPOD_REPO ||
-  (existsSync(join(CANDIDATE_REPO, 'agentpod', 'server.py'))
-    ? CANDIDATE_REPO
-    : 'D:\\AntiGravity\\sandboxie-plus');
+const REPO_PATH_FILE = resolve(HERE, '..', '..', 'repo_path.txt');
+function resolveAgentPodRepo() {
+  if (process.env.AGENTPOD_REPO) return process.env.AGENTPOD_REPO;
+  if (existsSync(join(CANDIDATE_REPO, 'agentpod', 'server.py'))) return CANDIDATE_REPO;
+  try {
+    if (existsSync(REPO_PATH_FILE)) {
+      const saved = readFileSync(REPO_PATH_FILE, 'utf8').trim();
+      if (saved && existsSync(join(saved, 'agentpod', 'server.py'))) return saved;
+    }
+  } catch {}
+  return 'D:\\AntiGravity\\sandboxie-plus';
+}
+const AGENTPOD_REPO = resolveAgentPodRepo();
 const PYTHON_EXE = process.env.AGENTPOD_PYTHON || 'python.exe';
 
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'DELETE']);

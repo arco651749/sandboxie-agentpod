@@ -1,4 +1,7 @@
-> **AgentPod Edition**: This fork adds **AgentPod** — a zero-interference multi-agent Windows GUI virtual workspace platform (Sandboxie ABI v2 + Virtual Monitors + DXGI + Native C++ UIA + Sidecar/MCP). See **[AGENTPOD.md](./AGENTPOD.md)** for architecture, 5-step setup, and `agentpod doctor`.
+> **AgentPod Edition / AgentPod 分支說明**:  
+> **EN**: This fork adds **AgentPod** — a zero-interference multi-agent Windows GUI virtual workspace platform (Sandboxie ABI v2 + Virtual Monitors + DXGI + Native C++ UIA + Sidecar/MCP).  
+> See **[AGENTPOD.md](./AGENTPOD.md)** for **Release (No-Build) & Source Installation Guides**, prerequisites, and `agentpod doctor`.  
+> **繁中**：本分支新增 **AgentPod** 多 Agent 零干擾 Windows GUI 虛擬工作區平台。請參閱 **[AGENTPOD.md](./AGENTPOD.md)** 查看完整的 **GitHub Release 免編譯安裝教學**、原始碼編譯流程與環境健檢 (`agentpod doctor`)。
 
 # Sandboxie Plus / Classic
 

@@ -378,7 +378,7 @@ def check_virtual_displays() -> CheckResult:
             status="fail",
             summary="Only 1 (primary) monitor active; AgentPod needs at least 1 virtual/secondary monitor",
             detail=detail,
-            fix_cmd="Install Amyuni usbmmidd_v2 and run: python.exe -X utf8 agentpod_tools/virtual_display.py add",
+            fix_cmd="Install Amyuni usbmmidd_v2 and run: python.exe -X utf8 agentpod_tools/virtual_display.py set 1 --width 3840 --height 2160",
         )
     res_desc = ", ".join(f"{m['device']} {m['rect'][2]}x{m['rect'][3]}" for m in secondary)
     return CheckResult(

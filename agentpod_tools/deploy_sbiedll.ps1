@@ -4,11 +4,15 @@ param(
     [string]$BuiltDll = "",
     [string]$BuiltDll32 = "",
     [string]$IniPath = "C:\Windows\Sandboxie.ini",
-    [string]$WorkRoot = "D:\AgentPod_Work",
+    [string]$WorkRoot = "",
     [int]$PodCount = 8
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $WorkRoot) {
+    $WorkRoot = if (Test-Path "D:\") { "D:\AgentPod_Work" } else { "C:\AgentPod_Work" }
+}
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $BuiltDll) {

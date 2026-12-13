@@ -32,6 +32,26 @@ if ($rc -ge 8) {
     throw "robocopy failed with exit code $rc"
 }
 
+# Bind installed mcp_config.json and sidecar repo_path.txt to the actual repo/release root
+$repoRootSlash = $repoRoot -replace '\\', '/'
+$mcpCfgPath = Join-Path $TargetRoot "mcp_config.json"
+$mcpCfgObj = [ordered]@{
+    mcpServers = [ordered]@{
+        agentpod = [ordered]@{
+            command = "python.exe"
+            args    = @("-X", "utf8", "-m", "agentpod.mcp_server")
+            cwd     = $repoRootSlash
+            env     = [ordered]@{
+                AGENTPOD_URL = "http://127.0.0.1:48380"
+                PYTHONPATH   = $repoRootSlash
+            }
+        }
+    }
+}
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($mcpCfgPath, ($mcpCfgObj | ConvertTo-Json -Depth 6), $utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $TargetRoot "repo_path.txt"), $repoRoot, $utf8NoBom)
+
 # Verify key plugin files exist
 $required = @(
     "plugin.json",

@@ -93,7 +93,9 @@ from .shm import (
 START_EXE = r"C:\Program Files\Sandboxie-Plus\Start.exe"
 SBIEDLL_PATH = r"C:\Program Files\Sandboxie-Plus\SbieDll.dll"
 DEFAULT_CHROME_EXE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-DEFAULT_WORK_ROOT = os.environ.get("AGENTPOD_WORK_ROOT", r"D:\AgentPod_Work")
+DEFAULT_WORK_ROOT = os.environ.get("AGENTPOD_WORK_ROOT") or (
+    r"D:\AgentPod_Work" if os.path.exists("D:\\") else r"C:\AgentPod_Work"
+)
 
 _sbie_dll = None
 _sbie_dll_tried = False
