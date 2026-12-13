@@ -70,6 +70,9 @@ typedef DWORD    (WINAPI *P_AP_GetClipboardSequenceNumber)(void);
 typedef HWND     (WINAPI *P_AP_GetOpenClipboardWindow)(void);
 typedef HWND     (WINAPI *P_AP_GetClipboardOwner)(void);
 typedef UINT     (WINAPI *P_AP_EnumClipboardFormats)(UINT format);
+typedef HANDLE   (WINAPI *P_AP_GetThreadDpiAwarenessContext)(void);
+typedef int      (WINAPI *P_AP_GetAwarenessFromDpiAwarenessContext)(HANDLE value);
+typedef HANDLE   (WINAPI *P_AP_SetThreadDpiAwarenessContext)(HANDLE dpiContext);
 
 /*---------------------------------------------------------------------------
  * Trampolines (original User32 functions)
@@ -111,6 +114,9 @@ static P_AP_GetClipboardSequenceNumber  __ap_GetClipboardSequenceNumber  = NULL;
 static P_AP_GetOpenClipboardWindow      __ap_GetOpenClipboardWindow      = NULL;
 static P_AP_GetClipboardOwner           __ap_GetClipboardOwner           = NULL;
 static P_AP_EnumClipboardFormats        __ap_EnumClipboardFormats        = NULL;
+static P_AP_GetThreadDpiAwarenessContext        __ap_GetThreadDpiAwarenessContext        = NULL;
+static P_AP_GetAwarenessFromDpiAwarenessContext __ap_GetAwarenessFromDpiAwarenessContext = NULL;
+static P_AP_SetThreadDpiAwarenessContext        __ap_SetThreadDpiAwarenessContext        = NULL;
 
 /*---------------------------------------------------------------------------
  * Module State
@@ -261,8 +267,8 @@ static BOOLEAN AgentPod_ParseIniRect(const WCHAR *str, RECT *outRect)
     return TRUE;
 }
 
-/* Lock-free Seqlock read of Host-owned read-only monitor rectangle */
-static BOOLEAN AgentPod_GetMonitorRect(RECT *rc)
+/* Lock-free Seqlock read of Host-owned read-only monitor rectangle (physical virtual-desktop coords) */
+static BOOLEAN AgentPod_GetPhysicalMonitorRect(RECT *rc)
 {
     const AGENTPOD_CFG *cfg = g_AgentPod_Cfg;
     if (cfg) {
@@ -302,6 +308,123 @@ static BOOLEAN AgentPod_GetMonitorRect(RECT *rc)
     return FALSE;
 }
 
+/* Query physical vs caller-logical monitor rects for mixed-DPI virtualization (e.g. System-DPI apps on 100% virtual monitor).
+ * Returns TRUE when caller is NOT Per-Monitor DPI aware and valid mapping rects were obtained. */
+static BOOLEAN AgentPod_QueryDpiMonitorMapping(const RECT *physTile, RECT *outPhysMon, RECT *outLogMon, HMONITOR *outHMon)
+{
+    HANDLE curCtx, pmCtx, prevCtx;
+    int awareness;
+    HMONITOR hMon;
+    MONITORINFO physMi, logMi;
+
+    if (!__ap_GetThreadDpiAwarenessContext ||
+        !__ap_GetAwarenessFromDpiAwarenessContext ||
+        !__ap_SetThreadDpiAwarenessContext ||
+        !__ap_MonitorFromRect ||
+        !__ap_GetMonitorInfoW)
+        return FALSE;
+
+    curCtx = __ap_GetThreadDpiAwarenessContext();
+    awareness = __ap_GetAwarenessFromDpiAwarenessContext(curCtx);
+    if (awareness == 2 /* DPI_AWARENESS_PER_MONITOR_AWARE */)
+        return FALSE;
+
+    pmCtx = (HANDLE)(LONG_PTR)-4; /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
+    prevCtx = __ap_SetThreadDpiAwarenessContext(pmCtx);
+    if (!prevCtx) {
+        pmCtx = (HANDLE)(LONG_PTR)-3; /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE */
+        prevCtx = __ap_SetThreadDpiAwarenessContext(pmCtx);
+    }
+    if (!prevCtx)
+        return FALSE;
+
+    hMon = __ap_MonitorFromRect(physTile, MONITOR_DEFAULTTONEAREST);
+    physMi.cbSize = sizeof(physMi);
+    if (!hMon || !__ap_GetMonitorInfoW(hMon, &physMi)) {
+        __ap_SetThreadDpiAwarenessContext(prevCtx);
+        return FALSE;
+    }
+
+    __ap_SetThreadDpiAwarenessContext(prevCtx);
+
+    logMi.cbSize = sizeof(logMi);
+    if (!__ap_GetMonitorInfoW(hMon, &logMi))
+        return FALSE;
+
+    if ((physMi.rcMonitor.right - physMi.rcMonitor.left) <= 0 ||
+        (physMi.rcMonitor.bottom - physMi.rcMonitor.top) <= 0 ||
+        (logMi.rcMonitor.right - logMi.rcMonitor.left) <= 0 ||
+        (logMi.rcMonitor.bottom - logMi.rcMonitor.top) <= 0)
+        return FALSE;
+
+    if (outPhysMon) *outPhysMon = physMi.rcMonitor;
+    if (outLogMon)  *outLogMon  = logMi.rcMonitor;
+    if (outHMon)    *outHMon    = hMon;
+    return TRUE;
+}
+
+static BOOLEAN AgentPod_GetMonitorRect(RECT *rc)
+{
+    RECT phys, physMon, logMon;
+    if (!AgentPod_GetPhysicalMonitorRect(&phys))
+        return FALSE;
+
+    if (AgentPod_QueryDpiMonitorMapping(&phys, &physMon, &logMon, NULL)) {
+        int physW = physMon.right  - physMon.left;
+        int physH = physMon.bottom - physMon.top;
+        int logW  = logMon.right   - logMon.left;
+        int logH  = logMon.bottom  - logMon.top;
+        if (physMon.left != logMon.left || physMon.top != logMon.top || physW != logW || physH != logH) {
+            rc->left   = logMon.left + MulDiv(phys.left   - physMon.left, logW, physW);
+            rc->top    = logMon.top  + MulDiv(phys.top    - physMon.top,  logH, physH);
+            rc->right  = logMon.left + MulDiv(phys.right  - physMon.left, logW, physW);
+            rc->bottom = logMon.top  + MulDiv(phys.bottom - physMon.top,  logH, physH);
+            return TRUE;
+        }
+    }
+
+    *rc = phys;
+    return TRUE;
+}
+
+static void AgentPod_PhysicalToLogicalPoint(LONG px, LONG py, LONG *outX, LONG *outY)
+{
+    RECT phys, physMon, logMon;
+    if (AgentPod_GetPhysicalMonitorRect(&phys) &&
+        AgentPod_QueryDpiMonitorMapping(&phys, &physMon, &logMon, NULL)) {
+        int physW = physMon.right  - physMon.left;
+        int physH = physMon.bottom - physMon.top;
+        int logW  = logMon.right   - logMon.left;
+        int logH  = logMon.bottom  - logMon.top;
+        if (physMon.left != logMon.left || physMon.top != logMon.top || physW != logW || physH != logH) {
+            *outX = logMon.left + MulDiv(px - physMon.left, logW, physW);
+            *outY = logMon.top  + MulDiv(py - physMon.top,  logH, physH);
+            return;
+        }
+    }
+    *outX = px;
+    *outY = py;
+}
+
+static void AgentPod_LogicalToPhysicalPoint(LONG lx, LONG ly, LONG *outX, LONG *outY)
+{
+    RECT phys, physMon, logMon;
+    if (AgentPod_GetPhysicalMonitorRect(&phys) &&
+        AgentPod_QueryDpiMonitorMapping(&phys, &physMon, &logMon, NULL)) {
+        int physW = physMon.right  - physMon.left;
+        int physH = physMon.bottom - physMon.top;
+        int logW  = logMon.right   - logMon.left;
+        int logH  = logMon.bottom  - logMon.top;
+        if (physMon.left != logMon.left || physMon.top != logMon.top || physW != logW || physH != logH) {
+            *outX = physMon.left + MulDiv(lx - logMon.left, physW, logW);
+            *outY = physMon.top  + MulDiv(ly - logMon.top,  physH, logH);
+            return;
+        }
+    }
+    *outX = lx;
+    *outY = ly;
+}
+
 static BOOLEAN AgentPod_IsTopLevelWindow(HWND hWnd)
 {
     LONG style;
@@ -328,8 +451,18 @@ static BOOLEAN AgentPod_IsTopLevelWindow(HWND hWnd)
 static HMONITOR AgentPod_GetTargetHMonitor(void)
 {
     RECT rc;
-    if (AgentPod_GetMonitorRect(&rc) && __ap_MonitorFromRect) {
-        HMONITOR hMon = __ap_MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    if (AgentPod_GetPhysicalMonitorRect(&rc) && __ap_MonitorFromRect) {
+        HMONITOR hMon = NULL;
+        if (__ap_SetThreadDpiAwarenessContext) {
+            HANDLE prevCtx = __ap_SetThreadDpiAwarenessContext((HANDLE)(LONG_PTR)-4);
+            if (!prevCtx)
+                prevCtx = __ap_SetThreadDpiAwarenessContext((HANDLE)(LONG_PTR)-3);
+            hMon = __ap_MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+            if (prevCtx)
+                __ap_SetThreadDpiAwarenessContext(prevCtx);
+        } else {
+            hMon = __ap_MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+        }
         if (hMon)
             return hMon;
     }
@@ -606,7 +739,7 @@ static BOOLEAN AgentPod_InitSharedMemory(void)
             stateView->seq           = 1;
             stateView->clip_rect_seq = 2;
             stateView->clip_seq      = 1;
-            if (AgentPod_GetMonitorRect(&mon)) {
+            if (AgentPod_GetPhysicalMonitorRect(&mon)) {
                 LONG cx = (mon.left + mon.right) / 2;
                 LONG cy = (mon.top + mon.bottom) / 2;
                 stateView->cursor_x   = cx;
@@ -1160,8 +1293,9 @@ static BOOL WINAPI AgentPod_SystemParametersInfoW(
 static BOOL WINAPI AgentPod_GetCursorPos(LPPOINT lpPoint)
 {
     if (AgentPod_IsVirtualInputEnabled() && lpPoint) {
-        lpPoint->x = AgentPod_ReadI32(&g_AgentPod_State->cursor_x);
-        lpPoint->y = AgentPod_ReadI32(&g_AgentPod_State->cursor_y);
+        LONG px = AgentPod_ReadI32(&g_AgentPod_State->cursor_x);
+        LONG py = AgentPod_ReadI32(&g_AgentPod_State->cursor_y);
+        AgentPod_PhysicalToLogicalPoint(px, py, &lpPoint->x, &lpPoint->y);
         return TRUE;
     }
     return __ap_GetCursorPos(lpPoint);
@@ -1181,16 +1315,18 @@ _FX BOOL AgentPod_SetCursorPos(int x, int y)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
         RECT mon;
-        if (AgentPod_IsConfineMonitorEnabled() && AgentPod_GetMonitorRect(&mon)) {
-            if (x < mon.left) x = mon.left;
-            if (x >= mon.right) x = mon.right - 1;
-            if (y < mon.top) y = mon.top;
-            if (y >= mon.bottom) y = mon.bottom - 1;
+        LONG px, py;
+        AgentPod_LogicalToPhysicalPoint(x, y, &px, &py);
+        if (AgentPod_IsConfineMonitorEnabled() && AgentPod_GetPhysicalMonitorRect(&mon)) {
+            if (px < mon.left) px = mon.left;
+            if (px >= mon.right) px = mon.right - 1;
+            if (py < mon.top) py = mon.top;
+            if (py >= mon.bottom) py = mon.bottom - 1;
         }
-        InterlockedExchange(&g_AgentPod_State->cursor_x, x);
-        InterlockedExchange(&g_AgentPod_State->cursor_y, y);
-        InterlockedExchange(&g_AgentPod_State->last_msg_x, x);
-        InterlockedExchange(&g_AgentPod_State->last_msg_y, y);
+        InterlockedExchange(&g_AgentPod_State->cursor_x, px);
+        InterlockedExchange(&g_AgentPod_State->cursor_y, py);
+        InterlockedExchange(&g_AgentPod_State->last_msg_x, px);
+        InterlockedExchange(&g_AgentPod_State->last_msg_y, py);
         InterlockedIncrement((volatile LONG *)&g_AgentPod_State->seq);
         return TRUE;
     }
@@ -1200,9 +1336,12 @@ _FX BOOL AgentPod_SetCursorPos(int x, int y)
 static DWORD WINAPI AgentPod_GetMessagePos(void)
 {
     if (AgentPod_IsVirtualInputEnabled()) {
-        SHORT x = (SHORT)AgentPod_ReadI32(&g_AgentPod_State->last_msg_x);
-        SHORT y = (SHORT)AgentPod_ReadI32(&g_AgentPod_State->last_msg_y);
-        return (DWORD)MAKELPARAM((USHORT)x, (USHORT)y);
+        LONG lx, ly;
+        AgentPod_PhysicalToLogicalPoint(
+            AgentPod_ReadI32(&g_AgentPod_State->last_msg_x),
+            AgentPod_ReadI32(&g_AgentPod_State->last_msg_y),
+            &lx, &ly);
+        return (DWORD)MAKELPARAM((USHORT)(SHORT)lx, (USHORT)(SHORT)ly);
     }
     return __ap_GetMessagePos();
 }
@@ -1210,8 +1349,10 @@ static DWORD WINAPI AgentPod_GetMessagePos(void)
 static __inline void AgentPod_PatchMsgPt(LPMSG lpMsg)
 {
     if (lpMsg && AgentPod_IsVirtualInputEnabled()) {
-        lpMsg->pt.x = AgentPod_ReadI32(&g_AgentPod_State->last_msg_x);
-        lpMsg->pt.y = AgentPod_ReadI32(&g_AgentPod_State->last_msg_y);
+        AgentPod_PhysicalToLogicalPoint(
+            AgentPod_ReadI32(&g_AgentPod_State->last_msg_x),
+            AgentPod_ReadI32(&g_AgentPod_State->last_msg_y),
+            &lpMsg->pt.x, &lpMsg->pt.y);
     }
 }
 
@@ -2094,6 +2235,14 @@ _FX BOOLEAN Gui_InitAgentPod(HMODULE module)
         g_AgentPod_ClipCsInit = FALSE;
         return TRUE;
     }
+
+    /* Resolve Win10+ DPI awareness helpers dynamically (safe NULL fallback on Win7/8) */
+    __ap_GetThreadDpiAwarenessContext = (P_AP_GetThreadDpiAwarenessContext)
+        GetProcAddress(module, "GetThreadDpiAwarenessContext");
+    __ap_GetAwarenessFromDpiAwarenessContext = (P_AP_GetAwarenessFromDpiAwarenessContext)
+        GetProcAddress(module, "GetAwarenessFromDpiAwarenessContext");
+    __ap_SetThreadDpiAwarenessContext = (P_AP_SetThreadDpiAwarenessContext)
+        GetProcAddress(module, "SetThreadDpiAwarenessContext");
 
     /* Install User32 hooks & synchronize the 8 __sys_* trampolines imported by gui.c */
     AGENTPOD_HOOK_SYNC_SYS(ShowWindow);

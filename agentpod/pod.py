@@ -137,6 +137,8 @@ _nc_user32.SendMessageTimeoutW.argtypes = [
 _nc_user32.SendMessageTimeoutW.restype = wintypes.LPARAM
 _nc_user32.IsZoomed.argtypes = [wintypes.HWND]
 _nc_user32.IsZoomed.restype = wintypes.BOOL
+_nc_user32.WindowFromPoint.argtypes = [POINT]
+_nc_user32.WindowFromPoint.restype = wintypes.HWND
 _nc_user32.GetMenu.argtypes = [wintypes.HWND]
 _nc_user32.GetMenu.restype = wintypes.HMENU
 _nc_user32.GetSubMenu.argtypes = [wintypes.HMENU, ctypes.c_int]
@@ -1043,12 +1045,24 @@ class AgentPod:
                 wins = self._win_cache
             else:
                 wins = self.list_windows()
+            pod_hwnds = {w["hwnd_int"] for w in wins}
             root = 0
-            for w in wins:
-                l, t, r, b = w["rect"]
-                if l <= sx < r and t <= sy < b and user32.IsWindow(w["hwnd_int"]):
-                    root = w["hwnd_int"]
-                    break
+            # Prefer Win32 WindowFromPoint for top-level hit-testing because it respects
+            # per-pixel WS_EX_LAYERED alpha transparency (e.g. Qt/WPS drop-shadow overlays).
+            wfp = _nc_user32.WindowFromPoint(POINT(sx, sy))
+            if wfp:
+                wfp_root = int(user32.GetAncestor(wfp, GA_ROOT) or wfp)
+                if wfp_root in pod_hwnds and user32.IsWindow(wfp_root):
+                    root = wfp_root
+            if not root:
+                for w in wins:
+                    l, t, r, b = w["rect"]
+                    if l <= sx < r and t <= sy < b and user32.IsWindow(w["hwnd_int"]):
+                        ex_style = user32.GetWindowLongW(w["hwnd_int"], GWL_EXSTYLE)
+                        if ex_style & WS_EX_TRANSPARENT:
+                            continue
+                        root = w["hwnd_int"]
+                        break
             if not root:
                 root = self._resolve_hwnd(None)
 
