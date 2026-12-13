@@ -12,11 +12,17 @@
 
 **繁體中文**：**AgentPod** 為每個 AI Agent 分配獨立的 Windows GUI 隔離工作區（**1 個 Sandboxie 沙盒 + 1 個虛擬顯示器 Tile + 獨立虛擬滑鼠 / 鍵盤 / 剪貼簿**），讓多個 Agent 可以同時操作真實的 Windows 桌面軟體與瀏覽器，**完全不搶佔本機滑鼠游標與視窗焦點**，並支援人類透過 Sidecar 即時監控、接管與截圖標記協作。
 
-## Live Screenshots / 實機運行截圖
+## Live Screenshots / 實機運行截圖（8 款隔離軟體實測）
 
-| Isolated Browser + Native C++ UIA Set-of-Mark (`@1..@N`)<br>隔離瀏覽器 + 原生 C++ UIA 無障礙標記 | Isolated 3D / CAD / Office Desktop Apps (`[#]` Sandboxed Blender)<br>隔離重型桌面軟體實機（Sandboxie `[#]` 沙盒運行 Blender 5.2） |
+| **Chrome + Native C++ UIA Set-of-Mark (`@1..@120`)**<br>隔離瀏覽器 + 原生無障礙標記 | **Firefox (Sandboxed Virtual Tile)**<br>隔離 Firefox 瀏覽器 |
 | :---: | :---: |
-| ![AgentPod Chrome UIA Set-of-Mark](./.github/images/agentpod/demo-chrome-uia-som.jpg) | ![AgentPod Sandboxed Blender 3D](./.github/images/agentpod/demo-blender-sandbox.jpg) |
+| ![AgentPod Chrome UIA Set-of-Mark](./.github/images/agentpod/demo-chrome-uia-som.jpg) | ![AgentPod Firefox](./.github/images/agentpod/demo-firefox.jpg) |
+| **Blender 5.2 LTS (`[#]` Sandboxed 3D)**<br>沙盒隔離 3D 建模（StagBeetle） | **FreeCAD 1.1.4 (`AgentPod 1` 3D CAD)**<br>沙盒隔離機械組件（ISO15552 氣壓缸） |
+| ![AgentPod Sandboxed Blender 3D](./.github/images/agentpod/demo-blender-sandbox.jpg) | ![AgentPod FreeCAD](./.github/images/agentpod/demo-freecad.jpg) |
+| **KiCad 10.0 (EDA / Schematic & PCB)**<br>沙盒隔離電路設計軟體 | **LabVIEW 2022 x64 (Front Panel & Block Diagram)**<br>沙盒隔離儀控開發環境 |
+| ![AgentPod KiCad](./.github/images/agentpod/demo-kicad.jpg) | ![AgentPod LabVIEW](./.github/images/agentpod/demo-labview.jpg) |
+| **WPS Office (Mixed-DPI + Layered Overlay Hit-Test)**<br>沙盒隔離 WPS Office（混合 DPI 與浮層點擊） | **Microsoft Word (Office 16)**<br>沙盒隔離 Microsoft Word |
+| ![AgentPod WPS Office](./.github/images/agentpod/demo-wps.jpg) | ![AgentPod Microsoft Word](./.github/images/agentpod/demo-word.jpg) |
 
 ---
 

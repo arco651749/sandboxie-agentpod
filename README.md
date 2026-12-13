@@ -7,9 +7,17 @@
 > Download **[v0.1.0-beta Release](https://github.com/arco651749/sandboxie-agentpod/releases/tag/v0.1.0-beta)** or read **[AGENTPOD.md](./AGENTPOD.md)** for the bilingual **No-Build & Source Installation Guide**.  
 > **繁中**：本分支新增 **AgentPod** 多 Agent 零干擾 Windows GUI 虛擬工作區平台，讓多個 AI 同時操作真實 Windows 桌面軟體與瀏覽器而不搶佔本機滑鼠與焦點。請直接下載 **[v0.1.0-beta 測試版](https://github.com/arco651749/sandboxie-agentpod/releases/tag/v0.1.0-beta)** 或參閱 **[AGENTPOD.md](./AGENTPOD.md)** 查看雙語免編譯安裝教學。
 
-| Isolated Browser + Native C++ UIA Set-of-Mark (`@1..@N`)<br>隔離瀏覽器 + 原生 C++ UIA 無障礙標記 | Isolated 3D / CAD / Office Desktop Apps (`[#]` Sandboxed Blender)<br>隔離重型桌面軟體實機（Sandboxie `[#]` 沙盒運行 Blender 5.2） |
+### Live Verified Apps Gallery / 已實機驗證的隔離應用展示（共 8 款）
+
+| **Chrome + Native C++ UIA Set-of-Mark (`@1..@120`)**<br>隔離瀏覽器 + 原生無障礙標記 | **Firefox (Sandboxed Virtual Tile)**<br>隔離 Firefox 瀏覽器 |
 | :---: | :---: |
-| ![AgentPod Chrome UIA Set-of-Mark](./.github/images/agentpod/demo-chrome-uia-som.jpg) | ![AgentPod Sandboxed Blender 3D](./.github/images/agentpod/demo-blender-sandbox.jpg) |
+| ![AgentPod Chrome UIA Set-of-Mark](./.github/images/agentpod/demo-chrome-uia-som.jpg) | ![AgentPod Firefox](./.github/images/agentpod/demo-firefox.jpg) |
+| **Blender 5.2 LTS (`[#]` Sandboxed 3D)**<br>沙盒隔離 3D 建模（StagBeetle） | **FreeCAD 1.1.4 (`AgentPod 1` 3D CAD)**<br>沙盒隔離機械組件（ISO15552 氣壓缸） |
+| ![AgentPod Sandboxed Blender 3D](./.github/images/agentpod/demo-blender-sandbox.jpg) | ![AgentPod FreeCAD](./.github/images/agentpod/demo-freecad.jpg) |
+| **KiCad 10.0 (EDA / Schematic & PCB)**<br>沙盒隔離電路設計軟體 | **LabVIEW 2022 x64 (Front Panel & Block Diagram)**<br>沙盒隔離儀控開發環境 |
+| ![AgentPod KiCad](./.github/images/agentpod/demo-kicad.jpg) | ![AgentPod LabVIEW](./.github/images/agentpod/demo-labview.jpg) |
+| **WPS Office (Mixed-DPI + Layered Overlay Hit-Test)**<br>沙盒隔離 WPS Office（混合 DPI 與浮層點擊） | **Microsoft Word (Office 16)**<br>沙盒隔離 Microsoft Word |
+| ![AgentPod WPS Office](./.github/images/agentpod/demo-wps.jpg) | ![AgentPod Microsoft Word](./.github/images/agentpod/demo-word.jpg) |
 
 ---
 
