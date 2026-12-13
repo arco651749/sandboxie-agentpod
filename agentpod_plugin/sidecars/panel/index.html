@@ -34,6 +34,9 @@
       <span id="fpsBadge" class="badge">-- FPS</span>
     </div>
 
+    <!-- Takeover Status Strip (outside viewport so it never covers app tabs/menus) -->
+    <div id="takeoverBanner" class="takeover-banner hidden">🎮 人工接管中 — 可自由點擊與輸入（此 Pod 的 AI 已暫停，結束請再點右上角「🔒 接管中」）</div>
+
     <!-- Floating Toast (independent from #podMeta) -->
     <div id="toastBanner" class="toast-banner hidden" role="status" aria-live="polite"></div>
 
@@ -49,7 +52,6 @@
             <div class="empty-title">尚無選中的 AgentPod</div>
             <div class="empty-sub">請點左上角 <b>+ Pod</b> 建立沙盒，或由 AI Agent 透過 MCP 建立後自動出現。</div>
           </div>
-          <div id="takeoverBanner" class="takeover-banner hidden">🎮 人工接管中 — 可自由點擊與輸入（此 Pod 的 AI 已暫停，結束請再點右上角「🔒 接管中」）</div>
         </div>
       </div>
 
