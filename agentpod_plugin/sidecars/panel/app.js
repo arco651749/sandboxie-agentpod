@@ -11,6 +11,7 @@
   const podSelect = document.getElementById('podSelect');
   const btnViewMode = document.getElementById('btnViewMode');
   const btnNewPod = document.getElementById('btnNewPod');
+  const btnNewHost = document.getElementById('btnNewHost');
   const btnDestroyPod = document.getElementById('btnDestroyPod');
   const btnQuality = document.getElementById('btnQuality');
   const btnHumanLock = document.getElementById('btnHumanLock');
@@ -26,6 +27,7 @@
   const streamCtx = streamCanvas.getContext('2d');
   const annotCanvas = document.getElementById('annotationCanvas');
   const emptyHint = document.getElementById('emptyHint');
+  const hostModeBanner = document.getElementById('hostModeBanner');
   const takeoverBanner = document.getElementById('takeoverBanner');
   const quickTextInput = document.getElementById('quickTextInput');
   const btnQuickPaste = document.getElementById('btnQuickPaste');
@@ -307,6 +309,8 @@
     const p = currentPod();
     if (!p) {
       podMeta.textContent = pods.length ? '請選擇一個 Pod' : '尚無執行中的 Pod（點左上角 + Pod 建立）';
+      hostModeBanner?.classList.add('hidden');
+      streamCanvas.classList.remove('host-active');
       takeoverBanner.classList.add('hidden');
       btnHumanLock.classList.remove('locked');
       btnHumanLock.textContent = '✋ 接管';
@@ -314,10 +318,14 @@
       syncInteractiveControls(false);
       return;
     }
+    const isHost = p.mode === 'host';
+    hostModeBanner?.classList.toggle('hidden', !isHost);
+    streamCanvas.classList.toggle('host-active', isHost);
     const r = p.slot?.rect || [0, 0, 0, 0];
     const title = p.windows?.[0]?.title || '(尚無可見視窗)';
     const modeTag = p.human_locked ? '🎮 接管中' : '👁 觀看中';
-    podMeta.textContent = `${modeTag} | ${p.box_name} | ${p.slot?.slot_id} (${r[2]}x${r[3]}) | ${title}`;
+    const scopeTag = isHost ? `⚠️ HOST(${p.host_target || 'primary'})` : p.box_name;
+    podMeta.textContent = `${modeTag} | ${scopeTag} | ${p.slot?.slot_id} (${r[2]}x${r[3]}) | ${title}`;
     if (p.human_locked) {
       takeoverBanner.classList.remove('hidden');
       btnHumanLock.classList.add('locked');
@@ -346,7 +354,7 @@
           selectedPodId = pods[0]?.pod_id || '';
           if (prevSelected && selectedPodId !== prevSelected) clearStreamCanvas();
         }
-        const sig = pods.map((p) => `${p.pod_id}|${p.box_name}|${p.window_count}`).join(';') + `::${selectedPodId}`;
+        const sig = pods.map((p) => `${p.pod_id}|${p.mode || 'pod'}|${p.box_name}|${p.window_count}`).join(';') + `::${selectedPodId}`;
         if (sig !== lastSelectSignature) {
           lastSelectSignature = sig;
           podSelect.replaceChildren();
@@ -354,7 +362,9 @@
             for (const p of pods) {
               const opt = document.createElement('option');
               opt.value = String(p.pod_id || '');
-              opt.textContent = `${p.pod_id} (${p.box_name}) [${p.window_count}]`;
+              opt.textContent = p.mode === 'host'
+                ? `⚠️ [HOST] ${p.pod_id} (${p.host_target || 'primary'}) [${p.window_count}]`
+                : `${p.pod_id} (${p.box_name}) [${p.window_count}]`;
               if (p.pod_id === selectedPodId) opt.selected = true;
               podSelect.appendChild(opt);
             }
@@ -951,10 +961,38 @@
     }
   });
 
+  if (btnNewHost) {
+    btnNewHost.addEventListener('click', async () => {
+      if (!confirm('確定要開啟「Host Mode（本機實體桌面）」嗎？\n\n此模式不在沙盒內執行，適合安裝程式或無法沙盒化的軟體；AI 操作時將移動實體滑鼠（若你手動移動滑鼠會自動暫停 AI）。')) return;
+      btnNewHost.disabled = true;
+      showToast('正在開啟 Host Mode（本機實體桌面）...');
+      try {
+        let res = await daemonApi('POST', '/pods', { pod_id: 'host', mode: 'host', monitor: 'virtual' });
+        if (!res?.pod_id) {
+          res = await daemonApi('POST', '/pods', { pod_id: 'host', mode: 'host', monitor: 'primary' });
+        }
+        if (res?.pod_id) {
+          selectedPodId = res.pod_id;
+          clearStreamCanvas();
+          await refreshPods();
+          syncWsSubscription();
+          showToast(`已開啟 ⚠️ Host Mode (${res.slot?.monitor_name || 'primary'})`);
+        } else {
+          showToast(`開啟 Host Mode 失敗：${res?.error || 'unknown'}`);
+        }
+      } finally {
+        btnNewHost.disabled = false;
+      }
+    });
+  }
+
   btnDestroyPod.addEventListener('click', async () => {
     const p = currentPod();
     if (!p) return;
-    if (!confirm(`確定要終止並釋放 Pod「${p.pod_id}」（${p.box_name}）嗎？\n（沙盒內已設定的瀏覽器 Profile 檔案將保留）`)) return;
+    const promptMsg = p.mode === 'host'
+      ? `確定要關閉 Host Mode 監控「${p.pod_id}」嗎？\n（只會結束監控 Session，不會關閉你本機桌面上的應用程式）`
+      : `確定要終止並釋放 Pod「${p.pod_id}」（${p.box_name}）嗎？\n（沙盒內已設定的瀏覽器 Profile 檔案將保留）`;
+    if (!confirm(promptMsg)) return;
     btnDestroyPod.disabled = true;
     try {
       const res = await daemonApi('DELETE', `/pods/${encodeURIComponent(p.pod_id)}`);

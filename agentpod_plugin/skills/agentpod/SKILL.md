@@ -9,7 +9,8 @@ description: 多 Agent 零干擾 Windows GUI 虛擬工作區平台（AgentPod）
 
 ## 1. 標準工作流程（Lifecycle）
 
-1. **建立工作區**：呼叫 `pod_create(pod_id="my_task")`（可選 `box`、`slot`；若無可用虛擬螢幕會自動透過免管理員 IOCTL 掛載並對角線排版）。回傳內含 `pod_id`、`box_name`、`work_dir`（主機共享資料夾，例如 `D:\AgentPod_Work\AgentPod_1`）、`sandbox_root` 與 `slot` 座標。
+1. **建立工作區**：呼叫 `pod_create(pod_id="my_task")`（預設 `mode="pod"` 隔離沙盒；可選 `box`、`slot`；若無可用虛擬螢幕會自動透過免管理員 IOCTL 掛載並對角線排版）。回傳內含 `pod_id`、`mode`、`box_name`、`work_dir`（主機共享資料夾，例如 `D:\AgentPod_Work\AgentPod_1`）、`sandbox_root` 與 `slot` 座標。
+   - **Host Mode（非沙盒本機模式）**：僅在需要安裝本機軟體、修改系統設定、或操作無法在沙盒內執行的程式（如 MSIX / 硬體工具）時，才顯式呼叫 `pod_create(pod_id="host", mode="host", monitor="virtual" | "primary")`（全機限單例，絕不自動從沙盒降級；使用 `monitor="virtual"` 時會自動佔用獨立虛擬 Tile，可與 Pod Mode 同時並行；偵測到人類移動實體滑鼠時會自動鎖定 `PAUSED_BY_HUMAN`）。
 2. **啟動應用程式**：
    - Chrome：`pod_launch_chrome(pod_id, url="https://example.com", import_host_profile=False)`
    - Firefox：`pod_launch_firefox(pod_id, url="https://example.com", import_host_profile=False)`（若需帶入主機書籤與登入態，**必須經使用者明確同意**再設 `import_host_profile=True`）
@@ -29,7 +30,7 @@ description: 多 Agent 零干擾 Windows GUI 虛擬工作區平台（AgentPod）
 
 | 分類 | 工具名稱 | 主要參數與用途 |
 |------|----------|----------------|
-| **Pod 生命週期** | `pod_create` | `pod_id?`, `box?`, `slot?` — 建立新 Pod（無螢幕自動掛載），回傳 `work_dir`、`sandbox_root` 與 `slot` |
+| **Pod 生命週期** | `pod_create` | `pod_id?`, `mode?` (`pod`/`host`), `monitor?` (`primary`/`virtual`), `box?`, `slot?` — 建立新 Pod 或顯式開啟單例 Host Mode |
 | | `pod_list` | 列出所有運作中的 Pod、視窗與 `human_locked` 狀態 |
 | | `pod_destroy` | `pod_id`, `clean_files?` — 終止行程並釋放沙盒與 Tile |
 | **程式啟動與視窗** | `pod_launch` | `pod_id`, `exe`, `args?`, `wait_window_sec?` — 啟動任意 64-bit Windows 程式 |

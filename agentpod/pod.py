@@ -532,6 +532,7 @@ class AgentPod:
             wins = self.list_windows()
             return {
                 "pod_id": self.pod_id,
+                "mode": "pod",
                 "box_name": self.box_name,
                 "slot": self.slot.to_dict(),
                 "work_dir": self.work_dir,

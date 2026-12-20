@@ -17,7 +17,8 @@
           <option value="">(無執行中 Pod)</option>
         </select>
         <button id="btnViewMode" class="btn" title="切換單 Pod 操控 / 多 Pod 總覽牆" aria-label="切換多 Pod 總覽牆" aria-pressed="false">⊞ 牆</button>
-        <button id="btnNewPod" class="btn" title="建立新 AgentPod" aria-label="建立新 AgentPod">+ Pod</button>
+        <button id="btnNewPod" class="btn" title="建立新隔離 AgentPod（沙盒模式）" aria-label="建立新隔離 AgentPod">+ Pod</button>
+        <button id="btnNewHost" class="btn host-btn" title="開啟本機實體桌面控制（Host Mode，非沙盒）" aria-label="開啟 Host Mode">+ Host</button>
         <button id="btnDestroyPod" class="btn danger-btn" title="終止並關閉目前選中的 Pod" aria-label="終止目前選中的 Pod">🗑</button>
       </div>
       <div class="top-right">
@@ -33,6 +34,9 @@
       <span id="podMeta" class="meta-text">正在連線至 AgentPod Daemon (48380)...</span>
       <span id="fpsBadge" class="badge">-- FPS</span>
     </div>
+
+    <!-- Host Mode Warning Strip (outside viewport) -->
+    <div id="hostModeBanner" class="host-banner hidden">⚠️ HOST MODE（本機實體桌面 — 非沙盒，AI 將控制實體滑鼠；人類動滑鼠會自動暫停 AI）</div>
 
     <!-- Takeover Status Strip (outside viewport so it never covers app tabs/menus) -->
     <div id="takeoverBanner" class="takeover-banner hidden">🎮 人工接管中 — 可自由點擊與輸入（此 Pod 的 AI 已暫停，結束請再點右上角「🔒 接管中」）</div>

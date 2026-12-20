@@ -7,7 +7,8 @@ import os
 import re
 import threading
 
-from .display_pool import DisplayPool, ensure_virtual_monitors
+from .display_pool import DisplayPool, ensure_virtual_monitors, list_active_displays
+from .host_pod import HostPod
 from .pod import AgentPod
 
 SANDBOXIE_INI_PATH = r"C:\Windows\Sandboxie.ini"
@@ -75,14 +76,15 @@ class PodManager:
             auto_mount=auto_mount_monitors,
             on_slot_moved=self._sync_pod_slot_shm,
         )
-        self._pods: dict[str, AgentPod] = {}
+        self._pods: dict[str, AgentPod | HostPod] = {}
         self._box_to_pod: dict[str, str] = {}
         self._terminating_boxes: set[str] = set()
+        self._host_pod_id: str | None = None
 
     def _sync_pod_slot_shm(self, pod_id: str, slot):
         with self._lock:
             pod = self._pods.get(pod_id)
-        if pod is not None:
+        if pod is not None and getattr(pod, "mode", "pod") == "pod":
             try:
                 from .shm import HWND_TOP, SWP_NOACTIVATE, user32
                 SW_SHOWNOACTIVATE = 4
@@ -110,6 +112,9 @@ class PodManager:
                 "boxes_free": [b for b in boxes if b not in self._box_to_pod],
                 "slots": self.display_pool.status(),
                 "active_pods": list(self._pods.keys()),
+                "host_active": self._host_pod_id is not None,
+                "host_pod_id": self._host_pod_id,
+                "displays": list_active_displays(),
             }
 
     def mount_monitors(self, count: int) -> dict:
@@ -124,20 +129,49 @@ class PodManager:
         preferred_box: str | None = None,
         preferred_slot: str | None = None,
         hide_taskbar: bool = True,
-    ) -> AgentPod:
+        mode: str = "pod",
+        monitor: str | None = None,
+    ) -> AgentPod | HostPod:
+        mode_norm = (mode or "pod").strip().lower()
+        if mode_norm not in ("pod", "host"):
+            raise ValueError(f"Invalid mode {mode!r}; must be 'pod' or 'host'")
+
         with self._lock:
+            if pod_id is not None:
+                if not isinstance(pod_id, str) or not _SAFE_POD_ID_RE.match(pod_id):
+                    raise ValueError(f"Invalid pod_id {pod_id!r}; allowed: [A-Za-z0-9._-] (1..64)")
+                if pod_id in self._pods:
+                    return self._pods[pod_id]
+
+            if mode_norm == "host":
+                if self._host_pod_id is not None and self._host_pod_id in self._pods:
+                    if pod_id is None or pod_id == self._host_pod_id:
+                        return self._pods[self._host_pod_id]
+                    raise RuntimeError(
+                        f"Only 1 Host Mode session can be active at a time (already active: {self._host_pod_id!r})."
+                    )
+                pid = pod_id or "host"
+                if pid in self._pods:
+                    raise RuntimeError(f"Pod ID {pid!r} is already in use")
+                reserved_slot = None
+                if monitor and monitor.strip().lower() == "virtual":
+                    reserved_slot = self.display_pool.allocate(pid, preferred_slot=preferred_slot)
+                try:
+                    host_pod = HostPod(pod_id=pid, monitor=monitor, slot=reserved_slot)
+                except Exception:
+                    if reserved_slot is not None:
+                        self.display_pool.release(pid)
+                    raise
+                self._pods[pid] = host_pod
+                self._host_pod_id = pid
+                return host_pod
+
             boxes = self.available_boxes()
             if not boxes:
                 raise RuntimeError(
                     f"No AgentPod=y boxes configured in {self.ini_path}. "
                     "Run deploy_sbiedll.ps1 to provision AgentPod boxes."
                 )
-
-            if pod_id is not None:
-                if not isinstance(pod_id, str) or not _SAFE_POD_ID_RE.match(pod_id):
-                    raise ValueError(f"Invalid pod_id {pod_id!r}; allowed: [A-Za-z0-9._-] (1..64)")
-                if pod_id in self._pods:
-                    return self._pods[pod_id]
 
             # Choose an unused Sandboxie Box (never pick boxes currently terminating)
             busy_boxes = set(self._box_to_pod.keys()) | self._terminating_boxes
@@ -195,16 +229,31 @@ class PodManager:
             pod = self._pods.pop(pod_id, None)
             if not pod:
                 return {"ok": False, "error": f"Pod {pod_id!r} not found"}
-            # Keep box & slot reserved in terminating state until pod.close() finishes
-            self._terminating_boxes.add(pod.box_name)
+            is_host = getattr(pod, "mode", "pod") == "host"
+            if is_host:
+                if self._host_pod_id == pod_id:
+                    self._host_pod_id = None
+            else:
+                # Keep box & slot reserved in terminating state until pod.close() finishes
+                self._terminating_boxes.add(pod.box_name)
         try:
-            pod.close(terminate_apps=True, clean_files=clean_files)
+            if is_host:
+                pod.close(terminate_apps=False, clean_files=False)
+            else:
+                pod.close(terminate_apps=True, clean_files=clean_files)
         finally:
             with self._lock:
-                self._box_to_pod.pop(pod.box_name, None)
-                self._terminating_boxes.discard(pod.box_name)
+                if not is_host:
+                    self._box_to_pod.pop(pod.box_name, None)
+                    self._terminating_boxes.discard(pod.box_name)
                 self.display_pool.release(pod_id)
-        return {"ok": True, "pod_id": pod_id, "box_name": pod.box_name, "cleaned_files": clean_files}
+        return {
+            "ok": True,
+            "pod_id": pod_id,
+            "mode": "host" if is_host else "pod",
+            "box_name": pod.box_name,
+            "cleaned_files": False if is_host else clean_files,
+        }
 
     def destroy_all(self, clean_files: bool = False) -> dict:
         with self._lock:

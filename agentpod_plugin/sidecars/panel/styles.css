@@ -50,6 +50,8 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: 
 .btn.primary:hover { background: #2c59aa; }
 .btn.active { background: #263f70; border-color: var(--accent); color: #fff; }
 .btn.locked { background: #5a2b0d; border-color: var(--warn); color: #fde68a; }
+.btn.host-btn { border-color: #b45309; color: #fcd34d; }
+.btn.host-btn:hover { background: #451a03; border-color: #f59e0b; color: #fef3c7; }
 .btn.danger-btn:hover { border-color: var(--danger); color: #fecaca; }
 .icon-btn { padding: 0 7px; }
 
@@ -99,6 +101,18 @@ html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: 
 }
 .empty-title { font-size: 14px; font-weight: 600; color: var(--fg); margin-bottom: 6px; }
 .empty-sub { font-size: 12px; }
+
+.host-banner {
+  flex-shrink: 0;
+  text-align: center;
+  background: rgba(153, 27, 27, 0.94); color: #fee2e2; border-bottom: 1px solid #ef4444;
+  padding: 4px 10px; font-size: 11px; font-weight: 600; line-height: 1.4;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+#streamCanvas.host-active {
+  box-shadow: 0 0 0 2px #ef4444;
+}
 
 .takeover-banner {
   flex-shrink: 0;

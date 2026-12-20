@@ -181,6 +181,26 @@ powershell -ExecutionPolicy Bypass -File agentpod_tools\deploy_sbiedll.ps1 -Rest
 
 ---
 
+## Dual-Mode Execution: Pod Mode vs Host Mode / 雙模式執行：沙盒 Pod 模式與本機 Host 模式
+
+AgentPod supports two explicit execution modes on the same DXGI 60 FPS + Native C++ UIA + Sidecar + MCP stack:  
+AgentPod 在同一套 DXGI 60 FPS、原生 C++ UIA、Sidecar 與 MCP 架構上支援兩種明確分離的執行模式：
+
+| Feature / 特性 | **Pod Mode (`mode="pod"`, Default / 預設)** | **Host Mode (`mode="host"`, Explicit / 顯式啟動)** |
+| :--- | :--- | :--- |
+| **Isolation / 隔離方式** | Sandboxie-Plus Box + `SbieDll.dll` ABI v2 + Virtual Tile | Unsandboxed native Host OS (`SendInput` + Host Clipboard)<br>無沙盒直接操作本機系統 |
+| **Concurrency / 並行數** | 4–16 concurrent Pods / 支援多 Agent 並行 | Singleton (max 1 active Host session) / 全機同時僅限 1 個 |
+| **Best For / 適用場景** | Browsers, Blender, FreeCAD, KiCad, LabVIEW, Office, parallel tasks<br>日常瀏覽、3D/CAD、辦公與多工並行 | Software installers, system settings, Win11 MSIX apps, hardware tools<br>安裝軟體、系統設定、MSIX 商店應用或無法沙盒化的程式 |
+| **Safety Guard / 安全防護** | Zero host cursor/focus/clipboard interference | Explicit **`⚠️ HOST MODE`** red banner, auto-pause (`PAUSED_BY_HUMAN`) on physical mouse movement, graceful `WM_CLOSE` (never kills host apps on destroy) |
+
+### Host Mode Quick Usage / Host Mode 快速用法
+- **MCP**: `pod_create(pod_id="host", mode="host", monitor="virtual")` *(or `monitor="primary"`)*
+- **CLI**: `python.exe -X utf8 -m agentpod.cli create host --mode host --monitor virtual`
+- **Sidecar UI**: Click **`+ Host`** in the top toolbar (requires confirmation; auto-reserves a non-overlapping virtual Tile so it can run side-by-side with Sandbox Pods in Wall View).
+- **Window Dispatch API**: Move any existing host window onto the virtual monitor (`POST /pods/host/dispatch-virtual`) and restore it back to the primary display (`POST /pods/host/restore-primary`).
+
+---
+
 ## MCP Tools Overview (23 Tools) / MCP 工具總覽（共 23 個）
 
 | Category / 類別 | Tools / 工具名稱 |

@@ -394,6 +394,8 @@ def make_handler(
                         preferred_box=body.get("box"),
                         preferred_slot=body.get("slot"),
                         hide_taskbar=bool(body.get("hide_taskbar", True)),
+                        mode=body.get("mode", "pod"),
+                        monitor=body.get("monitor"),
                     )
                     self._send_json(pod.info(), status=201)
                     return
@@ -433,8 +435,23 @@ def make_handler(
                         )
                     elif action == "focus":
                         res = pod.focus_window(body["hwnd"])
+                    elif action == "dispatch-virtual":
+                        if not hasattr(pod, "dispatch_to_virtual"):
+                            raise ValueError("dispatch-virtual is only supported in Host Mode")
+                        res = pod.dispatch_to_virtual(body["hwnd"])
+                    elif action == "restore-primary":
+                        if not hasattr(pod, "restore_to_primary"):
+                            raise ValueError("restore-primary is only supported in Host Mode")
+                        res = pod.restore_to_primary(body["hwnd"])
                     elif action == "close-window":
-                        res = pod.close_window(body["hwnd"])
+                        if getattr(pod, "mode", "pod") == "host":
+                            res = pod.close_window(
+                                body["hwnd"],
+                                force=bool(body.get("force", False)),
+                                timeout_ms=int(body.get("timeout_ms", 2500)),
+                            )
+                        else:
+                            res = pod.close_window(body["hwnd"])
                     elif action == "menu-command":
                         res = pod.invoke_menu_command(
                             hwnd=body["hwnd"],

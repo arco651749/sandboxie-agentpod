@@ -24,13 +24,23 @@ DAEMON_PORT = extract_port_from_url(DAEMON_URL, 48380)
 TOOLS = [
     {
         "name": "pod_create",
-        "description": "Allocate an isolated Windows GUI workspace (AgentPod = 1 Sandboxie Box + 1 Virtual Monitor Tile + isolated virtual mouse/keyboard/clipboard).",
+        "description": "Allocate a Windows GUI workspace. Default mode='pod' creates an isolated Sandboxie Box + Virtual Monitor Tile (zero host interference). Explicit mode='host' creates a singleton unsandboxed Host Desktop session (SendInput) for installers, system settings, or sandbox-incompatible apps.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "pod_id": {"type": "string", "description": "Optional custom Pod ID"},
-                "box": {"type": "string", "description": "Optional preferred Sandboxie Box name"},
-                "slot": {"type": "string", "description": "Optional preferred Tile Slot ID"},
+                "mode": {
+                    "type": "string",
+                    "enum": ["pod", "host"],
+                    "default": "pod",
+                    "description": "'pod' (default, isolated sandbox) or 'host' (explicit unsandboxed host desktop)",
+                },
+                "monitor": {
+                    "type": "string",
+                    "description": "Host Mode only: 'primary' (default), 'virtual', or monitor device name (e.g. '\\\\.\\DISPLAY1')",
+                },
+                "box": {"type": "string", "description": "Pod Mode only: optional preferred Sandboxie Box name"},
+                "slot": {"type": "string", "description": "Pod Mode only: optional preferred Tile Slot ID"},
             },
         },
     },

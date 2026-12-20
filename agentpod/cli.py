@@ -56,8 +56,10 @@ def main():
     p_m = sub.add_parser("mount", help="Mount exact count of virtual monitors (0..4)")
     p_m.add_argument("count", type=int)
 
-    p_c = sub.add_parser("create", help="Allocate a new isolated AgentPod")
+    p_c = sub.add_parser("create", help="Allocate a new AgentPod (Pod Mode or Host Mode)")
     p_c.add_argument("pod_id", nargs="?", default=None)
+    p_c.add_argument("--mode", choices=["pod", "host"], default="pod", help="pod (isolated sandbox) or host (unsandboxed host desktop)")
+    p_c.add_argument("--monitor", default=None, help="Host Mode target monitor ('primary', 'virtual', or device name)")
     p_c.add_argument("--box", default=None)
     p_c.add_argument("--slot", default=None)
     p_c.add_argument("--show-taskbar", action="store_true")
@@ -189,7 +191,12 @@ def main():
         res = api_request(base, "POST", "/pool/monitors", {"count": args.count})
     elif args.cmd == "create":
         res = api_request(base, "POST", "/pods", {
-            "pod_id": args.pod_id, "box": args.box, "slot": args.slot, "hide_taskbar": not args.show_taskbar
+            "pod_id": args.pod_id,
+            "mode": args.mode,
+            "monitor": args.monitor,
+            "box": args.box,
+            "slot": args.slot,
+            "hide_taskbar": not args.show_taskbar,
         })
     elif args.cmd == "list":
         res = api_request(base, "GET", "/pods")
